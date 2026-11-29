@@ -194,6 +194,44 @@ Owner 2026-11-19 (plan decision 37). Open `http://localhost:8770/fix` through th
 - These answers never count toward the check page's accuracy: the list is chosen for disagreeing, not drawn at random.
 - A submitted batch can't be undone from the page.
 
+## Activity check (#67, owner 2026-11-28)
+
+A second page on the same server (`verify-serve`, same address, no login): each morning one reviewer watches a random sample of camera-seen activities (`v_person_activities`), with a red box around the person, and says what the boxed person is doing. The page never shows what the system said. The per-kind agreement is the first measured accuracy of the activity layer.
+
+Needs the backend's `/worker/activities/pull` and `/worker/media/pull` (`vbb_device` with `vbb/nursery` holding `pullMachineActivities`), so deploy those first. The same worker token is used.
+
+**The unit** is one board's day: `/vmdata/vbb_eval/vbb_run/verify/act/<facility>_<day>_<did>/` with `frozen.json` (read-only), `act_marks.json` and `act_marks.log`. A board is its own unit so that its day is drawn once its own footage is complete, whatever the other boards have uploaded.
+
+**Schedule.** 08:00 Shanghai, after the boards' 00:30–06:30 uploads. The box clock is UTC, so 08:00 Shanghai is written as 00:00. The activity layer is on only for boards 73 and 74, which are in facility 5; `VBB_ACT_FACILITIES` (default `5`) lists the facilities:
+
+```text
+# Activity check draw: 08:00 Shanghai. The box clock is UTC, so it is written as 00:00.
+0 0 * * * /home/dosomi/dev/vbb_reid_server/scripts/act_build.sh
+```
+
+Each run goes over yesterday and the 7 days before it (`act-build --day auto --back 7`), newest first. For each day:
+
+- the day's activities are asked for on every run until the day is closed (a board whose activities were not rebuilt yet at 08:00 shows up on a later run); the footage links are asked for only while some board of the day has no unit;
+- a board whose unit exists is skipped, never redrawn (except a `frozen.json` that cannot be read, which is drawn again only if the unit has no `act_marks.json`; `/act` lists such a unit as "unreadable");
+- a board is READY, and drawn, when (a) for every activity of its day the chain of recordings (of that board and camera) reaches the activity's last second, and every recording in the chain has its tracks file up ("complete"); or (b) the board's set of footage and tracks files (how many, and a digest of their links, kept in `act/<facility>_<day>.media.json`) has been unchanged for 20 hours (boards upload only 00:30–06:30, so 20 h is longer than the 18 h between two upload windows), which means its uploads have stopped ("stable"; the board uploads the smallest file first, so "the last recording is up" does not mean the day is complete; the first run only records the set, and a board with no files at all is never taken for stable); or (c) the day is 7 or more days old (Shanghai, "week_old"), when whatever is left is drawn, with no clips if nothing had a recording, so it stops being retried;
+- otherwise the log says `waiting for <did>'s footage` and nothing is written for it; the next run tries again;
+- a day 7 or more days old is closed after it is drawn (`act/<facility>_<day>.final`): the backend is not asked about it again. To redraw a unit, a person deletes its folder, and the day's `.final` and `.media.json` files.
+
+**Run it once by hand** (one named day, or the default sweep):
+
+```bash
+/home/dosomi/dev/vbb_reid_server/scripts/act_build.sh --day 2026-11-27
+/home/dosomi/dev/vbb_reid_server/scripts/act_build.sh
+```
+
+The log is `logs/act_<time>.log`, and a failure adds a line to `FAILED`, as for the nightly job.
+
+**What is drawn.** Per board, activities whose start lies inside a footage recording of that board and camera (one whose camera the backend did not name is also accepted, and counted under `camera_unknown`). Preference: a camera known to be that camera's, then a recording that began at least 5 seconds earlier, then the one that reaches furthest. An activity that runs past that recording's end (a recording is a 30-minute segment) goes on in the next recording of the same board and camera when that one starts within 5 seconds of the previous end, for as many parts as it takes to reach 5 seconds past the activity's last second; the page plays the parts one after the other. Only when a needed next recording is missing, or starts later than that, is the activity `truncated` (counted, never shown to the reviewer; cutting only the 5-second margin is not truncation). Only an activity whose start no recording holds is counted under `no_video`. The draw is stratified by answer group: the reviewer's answer a name agrees with (bathing and supporting in the water are one group, feeding and burping are one) or `unscored` for the names this check does not score. Up to 3 clips of each group are drawn in turn while there is room (with more than 6 groups, not every group gets 3 of the 20), then the rest is filled at random. Within one board, day and group the draw is a uniform random subset. The boxes come from the footage's `footage_tracks` file, thinned to 5 a second of video time; a clip part without one is shown with a note. When two of the activity's tracks are in one frame, the box goes to the one seen latest at or before that frame.
+
+**Review.** Open `/act` on the check page's address. Answers save to `act_marks.json` (a later answer for a clip replaces the earlier one), with every answer as a line in `act_marks.log`. "Mark done" opens the unit's results and closes it: a done unit takes no more answers. A clip part streams through `/act/<unit>/video/<i>/<j>` (part j of clip i), which plays only that drawn part's footage from the picture site (`evidence/…mp4`): no link to the picture site reaches the browser, and there is no route that plays a link someone types in. Redirects from the picture site are refused before they are followed.
+
+**Reading the numbers.** A unit's page shows, per answer group, agree / scored with the 97.5 % lower bound (rounded down to 0.1 %; it holds because the draw within one board, day and group is a uniform random subset of the clips that had a recording), and an overall figure weighted by each group's pulled volume, with no bound; it also says how much of the volume has no scored answer. `/act` pools finished units over days with NO bound anywhere: each day's rate for a board and group counts by that day's pulled volume of the group (days with nothing scored are left out and reported), and across boards and overall the cells count by their volume. Both pages show what became of each board's day: pulled, with video, no video, truncated, no box, drawn, and drawn by (complete, stable or week_old, also kept in `counts.drawn_by` of `frozen.json`). In `/act`'s board and group rows, "pulled (all days)" is everything the board had of that group, and "pulled on days with a scored answer (the weight)" is the part that weighs in the average. One board's failure while drawing is logged and the board skipped; the other boards are drawn, and a week-old day is closed only when none failed.
+
 ## Known gaps
 
 - `vbb_contracts` is not merged: `machine_labels.md` is on its `claude/wonderful-hawking-vpm3va` branch, and it belongs to someone else.

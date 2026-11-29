@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from collections import Counter
 from dataclasses import fields, replace
@@ -463,6 +464,31 @@ def cmd_verify_build(args) -> None:
                     run_id=args.run_id, test_runs=getattr(args, "test_runs", False))
 
 
+def cmd_act_build(args) -> None:
+    from . import act
+    from .api import BackendClient
+    try:
+        client = BackendClient(args.backend, _read_token(args.token_file))
+    except ValueError as e:  # the message never contains the token
+        raise SystemExit(str(e)) from None
+    failed = []
+    days = _run_days(args)
+    if args.back:  # yesterday and the days before it, newest first: a board waits for its footage, so a day is tried again
+        from datetime import date, timedelta
+        if args.day != "auto":
+            raise SystemExit("--back goes with --day auto")
+        days = [(date.fromisoformat(days[0]) - timedelta(days=k)).isoformat() for k in range(args.back + 1)]
+    for day in days:
+        try:
+            act.build(client, Path(args.root), int(args.facility), day, n_per_board=args.n_per_board, tz_name=args.tz)
+        except Exception as e:  # one bad day must not stop the rest of a range; never echo the token
+            print(f"[act-build] {args.facility} {day}: FAILED: {client.redact(f'{e.__class__.__name__}: {e}')}",
+                  file=sys.stderr)
+            failed.append(day)
+    if failed:
+        raise SystemExit(f"[act-build] failed day(s): {', '.join(failed)}")
+
+
 def cmd_corrections(args) -> None:
     from .corrections import update_list
     for day in _run_days(args):
@@ -770,6 +796,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="draw from the newest DRY run of the night (DHW's test line) instead of the newest real one")
     sp.set_defaults(fn=cmd_verify_build)
 
+    sp = sub.add_parser("act-build", help="draw a day's sample of camera-seen activities, one unit per board, for the "
+                                          "activity check page (every morning, after the boards' night uploads)")
+    sp.add_argument("--backend", required=True, help="device backend base URL, e.g. https://host/api")
+    sp.add_argument("--token-file", required=True,
+                    help="file holding the worker token (mode 600); never pass the token on the command line")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--day", default="auto", help="auto (yesterday, facility time), YYYY-MM-DD, or A..B")
+    sp.add_argument("--tz", default="Asia/Shanghai", help="the facility's time zone")
+    sp.add_argument("--n-per-board", type=int, default=20, help="activities drawn per board (default 20)")
+    sp.add_argument("--back", type=int, default=0,
+                    help="with --day auto: also the N days before yesterday (a board whose footage is not up is drawn on a later run)")
+    sp.add_argument("--root", default=os.path.join(os.environ.get("VBB_RUN_ROOT", "/vmdata/vbb_eval/vbb_run"), "verify"),
+                    help="verification root (the one verify-serve serves); the night goes to <root>/act/<facility>_<day>")
+    sp.set_defaults(fn=cmd_act_build)
+
     sp = sub.add_parser("corrections", help="add a night to the correction list (nightly, after verify-build)")
     sp.add_argument("--runs", required=True, help="the run's --out folder")
     sp.add_argument("--verify-root", required=True, help="verification root; the list is <root>/corrections/list.json")
@@ -778,8 +819,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tz", default="Asia/Shanghai")
     sp.set_defaults(fn=cmd_corrections)
 
-    sp = sub.add_parser("verify-serve", help="the verification page and the correction list's batch review on "
-                                             "127.0.0.1, for an ssh tunnel")
+    sp = sub.add_parser("verify-serve", help="the verification page, the correction list's batch review and the activity "
+                                             "check (/act) on 127.0.0.1, for an ssh tunnel")
     sp.add_argument("--root", required=True, help="verification root")
     sp.add_argument("--port", type=int, default=8770)
     sp.add_argument("--bind", default="127.0.0.1", help="the address to listen on: 127.0.0.1 (ssh tunnel), or the box's "

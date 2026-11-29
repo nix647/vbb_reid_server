@@ -38,6 +38,9 @@ LAN crops ────┘   (GPU)    (per model)        shadow ───► labe
 - **Adjudication** (`adjudicate.py`): stratified sample (board state × face/no-face, spread
   over days, never already-labeled sightings) and a self-contained HTML page with a photo
   strip per person, no scores, answers kept in the browser and exported as CSV.
+- **Activity check** (`act.py`, `act-build`, served by `verify-serve` under `/act`): each morning a blind sample of
+  yesterday's camera-seen activities (20 per board), played with a red box around the person; the reviewer says what
+  the boxed person is doing, and the per-kind agreement is the activity layer's measured accuracy.
 
 ## Runbook on gpu-ubun
 

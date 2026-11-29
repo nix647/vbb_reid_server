@@ -1,0 +1,971 @@
+"""Activity check page (#67, owner 2026-11-28): a blind sample of yesterday's camera-seen activities, one board at a time.
+
+``v_person_activities`` holds what the cameras saw: one row = one identified person's stretch "with a baby", or one feed.
+Each morning one reviewer watches the footage of a random sample of those stretches, with a red box drawn around the
+person, and says what the boxed person is doing. The page never shows what the system said (kind, person, actions): the
+per-kind tally of agreements is the first measured accuracy of the activity layer.
+
+The review unit is one board's day, ``<facility>_<day>_<did>``:
+
+- ``build`` (``act-build``): pulls the day's activities and the footage and track-box files' links from the backend once,
+  then, for each board with activities, draws up to ``n_per_board`` of them whose start a recording of that board and
+  camera holds (an activity that runs past the recording's end is drawn and cut there), and freezes the unit, boxes
+  included, in ``<root>/act/<facility>_<day>_<did>/frozen.json`` (read-only). A board is drawn once its footage is up (a
+  recording holds the start of its last activity of the day) or once the day is a week old; until then nothing is written
+  for it. A unit that exists is never drawn again, and a day whose boards are all frozen costs no backend call.
+- ``ActStore`` and the page helpers: what ``verify-serve`` serves under ``/act``. The browser receives only a clip's address
+  on this server (``/act/<unit>/video/<i>``, which streams that item's footage and nothing else), its start and end, the
+  boxes and the frame size; no link to the picture site, and not the system's kind, the person or the expected answer,
+  which stay in ``frozen.json``. Answers save to ``act_marks.json`` (atomic) plus a line in ``act_marks.log``; results open
+  only for units marked done, and a done unit takes no more answers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import http.client
+import json
+import math
+import os
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from collections import defaultdict
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .metrics import cp_lower
+from .verify import _STYLE, IMAGE_PREFIX, MAX_POST, _atomic_json, _js
+
+# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is.
+KIND_OPTIONS: list[tuple[str, str]] = [
+    ("holding", "抱着宝宝"),
+    ("changing", "换尿布"),
+    ("feeding", "喂奶 / 拍嗝"),
+    ("bath", "洗澡 / 水中扶抱"),
+    ("dressing_drying", "穿衣 / 擦干"),
+    ("soothing", "安抚"),
+    ("nearby", "只是在宝宝身边"),
+    ("not_with_baby", "没有和宝宝在一起"),
+    ("wrong_person", "红框没有一直框住同一个人（空框、跟丢、跳到别人身上）"),
+    ("cant_tell", "看不清"),
+]
+OPTION_KEYS = [k for k, _ in KIND_OPTIONS]
+NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the activity's name
+_EXPECTED = {"holding": "holding", "changing": "changing", "feeding": "feeding", "bathing": "bath",
+             "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
+             "soothing": "soothing", "nearby": "nearby", "burping": "feeding"}
+
+MARGIN_S = 5            # footage kept before an activity's start and after its last second
+MIN_PER_KIND = 3        # per board, up to this many of each answer group are drawn (while there is room) before the rest is filled
+MIN_BOX_GAP_S = 0.2     # at most 5 boxes per second of footage
+BOX_NEAR_S = 0.5        # the page draws the nearest box within this many seconds of the video time
+
+UNIT_RE = re.compile(r"^\d+_\d{4}-\d{2}-\d{2}_\d+$")  # <facility>_<day>_<did>
+_DID_RE = re.compile(r"\d{1,12}")
+FINAL_AFTER_DAYS = 7    # a day this old is drawn whatever footage has arrived
+MIN_STABLE_S = 20 * 3600  # a board's uploads count as stopped when its set of files is unchanged for this long: boards upload
+                          # only 00:30-06:30, so 20 h is longer than the 18 h between two upload windows
+_VIDEO_PATH = re.compile(r"evidence/[A-Za-z0-9_\-./]+\.mp4")
+_RANGE = re.compile(r"bytes=(\d+-\d*|-\d+)")  # one range only; anything else is played from the start
+_ITEM_NO = re.compile(r"0|[1-9]\d*")
+_ACT_LOCK = threading.Lock()  # the page server is threaded: two answers must not save over each other
+
+
+def expected_answer(kind) -> str | None:
+    """The reviewer's answer that agrees with the system's activity name; None = a name the check does not score."""
+    return _EXPECTED.get(kind) if isinstance(kind, str) else None
+
+
+def answer_group(kind) -> str:
+    """The stratum an activity name is drawn and scored in: the reviewer's answer that agrees with it, or ``unscored`` for the
+    names this check does not score. Names that mean the same answer (bathing and supporting_in_water, feeding and burping)
+    are one group, so within one board and one group the draw is uniform."""
+    return expected_answer(kind) or "unscored"
+
+
+def video_url_ok(url) -> bool:
+    """A footage link the page may play: the picture site's own ``evidence/…mp4``, with nothing that could climb out of it."""
+    if not isinstance(url, str) or not url.startswith(IMAGE_PREFIX):
+        return False
+    rest = url[len(IMAGE_PREFIX):]
+    return bool(_VIDEO_PATH.fullmatch(rest)) and ".." not in rest
+
+
+# ------------------------------------------------------------------------------------ fetching --
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused when it arrives, before any request to where it points: the picture site never redirects, so
+    one is a link that has left the site (or something on this box's network that someone wants read)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_SITE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # no proxy, no redirects
+
+
+def default_fetch(url: str, timeout: float = 60) -> bytes:
+    """A file from the picture site, with no proxy and no redirect."""
+    try:
+        with _SITE.open(url, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            raise OSError(f"redirect refused (HTTP {e.code})") from None
+        raise
+
+
+def default_open_video(url: str, range_header: str | None):
+    """The upstream response for a footage file (a ``Range`` goes on to it). A 416 comes back as the answer it is."""
+    req = urllib.request.Request(url, headers={"Range": range_header} if range_header else {})
+    try:
+        return _SITE.open(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code == 416:
+            return e
+        if 300 <= e.code < 400:
+            raise OSError(f"redirect refused (HTTP {e.code})") from None
+        raise
+
+
+# ------------------------------------------------------------------------------------- the draw --
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) != float("inf")
+
+
+def _id_key(a: dict):
+    s = str(a.get("activity_id"))
+    return (0, int(s), "") if s.isdigit() else (1, 0, s)
+
+
+def _read_tracks(raw: bytes) -> dict:
+    """A ``footage_tracks`` file (gzip JSON Lines): the frame size and every frame line. A file a crash cut is read as far
+    as it goes; lines that are not JSON are skipped."""
+    text = zlib.decompressobj(31).decompress(raw).decode("utf-8", "replace")
+    header: dict = {}
+    frames = []
+    for line in text.splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        if o.get("kind") == "header":
+            header = o
+        elif o.get("kind") in (None, "frame") and isinstance(o.get("people"), list) and _num(o.get("ts")):
+            frames.append(o)
+    frames.sort(key=lambda f: f["ts"])
+    return {"w": header.get("frame_w") if _num(header.get("frame_w")) else None,
+            "h": header.get("frame_h") if _num(header.get("frame_h")) else None, "frames": frames}
+
+
+def _boxes(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_open: bool = False) -> list[list]:
+    """``[video_t, x1, y1, x2, y2]`` for the frames in [lo, hi] (board time; ``lo`` excluded with ``lo_open``) that show one of
+    the activity's tracks, at most 5 a second of VIDEO time. ``seen``: track id -> the time the activity says that track was
+    seen. When two of them are in one frame, the box goes to the track seen latest at or before the frame's time (the earliest,
+    if none had been seen yet). ``video_t`` is the frame's exact video time (``t``) when the board gave one, else ``ts``
+    minus the recording's start. Frames reach the tracker in bursts, so ``ts`` is no guide to spacing in the video."""
+    out: list[list] = []
+    last_ms = None
+    for f in tracks["frames"]:
+        ts = f["ts"]
+        if ts < lo or ts > hi or (lo_open and ts == lo):
+            continue
+        cands = [(seen[p["track_id"]], k, p) for k, p in enumerate(f["people"])
+                 if isinstance(p, dict) and type(p.get("track_id")) is int and p["track_id"] in seen
+                 and isinstance(p.get("box"), list) and len(p["box"]) == 4 and all(_num(x) for x in p["box"])]
+        if not cands:
+            continue
+        vt = f["t"] if _num(f.get("t")) else ts - rec_start
+        ms = round(vt * 1000)
+        if last_ms is not None and ms - last_ms < MIN_BOX_GAP_S * 1000:
+            continue
+        before = [c for c in cands if c[0] <= ts]
+        mine = (max(before, key=lambda c: (c[0], -c[1])) if before else min(cands, key=lambda c: (c[0], c[1])))[2]
+        last_ms = ms
+        out.append([round(vt, 3), *mine["box"]])
+    return out
+
+
+def _recording(recs: list, start: float, camera):
+    """The recording that holds the activity's START (``rec.start <= start < rec.end``), of the same camera or of one the
+    backend did not name. Preferred, in order: a camera known to be this one's; one that began at least ``MARGIN_S`` before
+    the start; the one that reaches furthest; then the link. -> the recording, or None."""
+    held = [r for r in recs if r["start"] <= start < r["end"] and (r["camera"] is None or r["camera"] == camera)]
+    return min(held, key=lambda r: (r["camera"] is None, r["start"] > start - MARGIN_S, -r["end"], r["url"]), default=None)
+
+
+def _next_recording(recs: list, prev: dict, camera):
+    """The recording that carries on from ``prev``: it starts no more than ``MARGIN_S`` after ``prev`` ends (earlier is fine:
+    an overlap) and reaches past it. Same camera or unnamed; known camera, then furthest reach, then link."""
+    nxt = [r for r in recs if r is not prev and r["start"] <= prev["end"] + MARGIN_S and r["end"] > prev["end"]
+           and (r["camera"] is None or r["camera"] == camera)]
+    return min(nxt, key=lambda r: (r["camera"] is None, -r["end"], r["url"]), default=None)
+
+
+def _chain(recs: list, a: dict):
+    """The recordings an activity is played from, in order: the one holding its start, then, while ``last + MARGIN_S`` is not
+    reached, the ones that carry on from it. -> [] when none holds the start."""
+    first = _recording(recs, a["start"], a.get("camera"))
+    if first is None:
+        return []
+    chain = [first]
+    while a["last"] + MARGIN_S > chain[-1]["end"]:
+        nxt = _next_recording(recs, chain[-1], a.get("camera"))
+        if nxt is None:
+            break
+        chain.append(nxt)
+    return chain
+
+
+def _sample(cands: list[dict], n: int, rng: random.Random) -> list[dict]:
+    """Up to ``MIN_PER_KIND`` of each answer group first, one group at a time in turn while there is room (so with more
+    groups than ``n / MIN_PER_KIND`` not every group gets its three), then the rest filled uniformly, ``n`` at most. Within one
+    group the draw is a uniform random subset."""
+    pools: dict[str, list] = defaultdict(list)
+    for a in sorted(cands, key=_id_key):
+        pools[answer_group(a["kind"])].append(a)
+    groups = sorted(pools)
+    rng.shuffle(groups)
+    for g in groups:
+        rng.shuffle(pools[g])
+    picks: list[dict] = []
+    for _ in range(MIN_PER_KIND):
+        for g in groups:
+            if len(picks) < n and pools[g]:
+                picks.append(pools[g].pop())
+    rest = [a for g in sorted(pools) for a in pools[g]]
+    rng.shuffle(rest)
+    picks += rest[:max(0, n - len(picks))]
+    rng.shuffle(picks)
+    return picks
+
+
+def _digest(urls) -> str:
+    return hashlib.sha256("\n".join(sorted(urls)).encode()).hexdigest()[:16]
+
+
+def _read_json(f: Path) -> dict:
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int | str = 1, fetch=None, log=print,
+          today: date | None = None, tz_name: str = "Asia/Shanghai", now: float | None = None) -> list[Path]:
+    """Draw one day's units: one per board with activities, ``<root>/act/<facility>_<day>_<did>/frozen.json`` (read-only).
+    -> the files written by this call.
+
+    A board is READY, and drawn, when (a) for every activity of its day the chain of recordings reaches the activity's last
+    second and every recording in the chain has its tracks file up ("complete"); or (b) its set of footage and tracks files
+    (``<facility>_<day>.media.json``: how many, and a digest of their links) has been unchanged for ``MIN_STABLE_S``, which
+    means its uploads have stopped ("stable": the board uploads the smallest file first, so the last recording being up proves
+    nothing); or (c) the day is ``FINAL_AFTER_DAYS`` old ("week_old"). The rule is kept in the unit's ``counts.drawn_by``. A
+    board that is not ready gets nothing written. A unit that exists is never drawn again, unless its ``frozen.json`` cannot be
+    read and nobody has answered it yet.
+
+    The day's activities are asked for on every run until the day is final (a board may be missing from an early pull); the
+    footage links only while some board of the day has no unit. A final day is drawn as far as it can be, then closed by
+    ``<facility>_<day>.final``: the backend is not asked about it again."""
+    base = Path(root) / "act"
+    today = today or datetime.now(ZoneInfo(tz_name)).date()
+    now = time.time() if now is None else now
+    final = (today - date.fromisoformat(day)).days >= FINAL_AFTER_DAYS
+    prefix = f"{facility_id}_{day}"
+    final_marker, media_file = base / f"{prefix}.final", base / f"{prefix}.media.json"
+
+    def frozen_path(did):
+        return base / f"{prefix}_{did}" / "frozen.json"
+
+    def settled(did):
+        """The unit exists. A frozen.json that cannot be read (a power cut after a rename without a sync can leave an empty
+        one) is drawn again, but only when nobody has answered the unit: answers refer to its items."""
+        f = frozen_path(did)
+        if not f.exists():
+            return False
+        try:
+            if isinstance(json.loads(f.read_text(encoding="utf-8")).get("items"), list):
+                return True
+        except (OSError, ValueError, AttributeError):
+            pass
+        if (f.parent / "act_marks.json").exists():
+            log(f"[act] {f.parent.name}: frozen.json is unreadable and the unit has answers: left as it is")
+            return True
+        log(f"[act] {f.parent.name}: frozen.json is unreadable and the unit has no answers: drawn again")
+        os.chmod(f, 0o644)
+        f.unlink()
+        return False
+
+    def close_day():
+        base.mkdir(parents=True, exist_ok=True)
+        final_marker.write_text(json.dumps({"closed_at": int(now)}), encoding="utf-8")
+
+    if final_marker.exists():
+        log(f"[act] {prefix}: closed, nothing to ask")
+        return []
+    fetch = fetch or default_fetch
+    activities = client.pull_activities(facility_id, day)
+    by_did: dict[str, list] = defaultdict(list)
+    for a in activities:
+        did = str(a.get("did"))
+        if _DID_RE.fullmatch(did):
+            by_did[did].append(a)
+        else:
+            log(f"[act] {prefix}: an activity of board {did!r} skipped (not a board number)")
+    dids = sorted(by_did, key=int)
+    done_boards = {d for d in dids if settled(d)}
+    if len(done_boards) == len(dids):
+        if final:
+            close_day()
+        else:
+            log(f"[act] {prefix}: every board is frozen")
+        return []
+    media = client.pull_media(facility_id, day)
+
+    recs: dict[str, list] = defaultdict(list)
+    tracks_of: dict[tuple, str] = {}
+    files_of: dict[str, list] = defaultdict(list)  # the board's footage and tracks links, for the stability check
+    for m in media:
+        did, session = str(m.get("did")), m.get("session_id")
+        if m.get("kind") in ("footage", "tracks") and isinstance(m.get("url"), str):
+            files_of[did].append(m["url"])
+        if m.get("kind") == "footage" and video_url_ok(m.get("url")) and _num(m.get("start_ts_wall")) \
+                and _num(m.get("end_ts_wall")) and m["end_ts_wall"] > m["start_ts_wall"]:
+            recs[did].append({"start": m["start_ts_wall"], "end": m["end_ts_wall"], "url": m["url"], "session": session,
+                              "camera": m["camera"] if isinstance(m.get("camera"), str) and m["camera"] else None})
+        elif m.get("kind") == "tracks" and isinstance(session, str) and isinstance(m.get("url"), str):
+            tracks_of[(did, session)] = m["url"]
+    for rs in recs.values():
+        rs.sort(key=lambda r: (r["start"], r["url"]))
+
+    seen_before = _read_json(media_file)
+    seen_now: dict[str, dict] = dict(seen_before)
+    stable: set[str] = set()
+    for did in dids:
+        n, digest = len(files_of[did]), _digest(files_of[did])
+        before = seen_before.get(did)
+        if isinstance(before, dict) and before.get("digest") == digest and before.get("n") == n:
+            if n > 0 and now - before.get("at", now) >= MIN_STABLE_S:
+                stable.add(did)
+        else:
+            seen_now[did] = {"n": n, "digest": digest, "at": int(now)}  # first seen, or changed: the wait starts again
+    base.mkdir(parents=True, exist_ok=True)
+    _atomic_json(media_file, seen_now)
+
+    parsed: dict[tuple, dict | None] = {}  # one download per recording session
+
+    def tracks_for(did: str, rec: dict):
+        key = (did, rec["session"])
+        if key not in parsed:
+            url = tracks_of.get(key)
+            parsed[key] = None
+            if url and url.startswith(IMAGE_PREFIX):
+                try:
+                    parsed[key] = _read_tracks(fetch(url))
+                except (OSError, EOFError, ValueError, zlib.error, http.client.HTTPException) as e:
+                    log(f"[act] {prefix}: tracks of {key[0]}/{key[1]} not readable ({e.__class__.__name__})")
+        return parsed[key]
+
+    def draw_board(did: str):
+        """-> the written frozen.json, or None when the board is not ready yet."""
+        acts = by_did[did]
+        timed = [a for a in acts if _num(a.get("start")) and _num(a.get("last")) and a["last"] >= a["start"]]
+        timed_ids = {id(a) for a in timed}
+        complete = bool(timed)  # (a): every activity's chain of recordings reaches its last second, each with its tracks file
+        for a in timed:
+            chain = _chain(recs.get(did, []), a)
+            if not chain or chain[-1]["end"] < a["last"] or any((did, r["session"]) not in tracks_of for r in chain):
+                complete = False
+                break
+        if complete:
+            drawn_by = "complete"
+        elif did in stable:
+            drawn_by = "stable"
+        elif final:
+            drawn_by = "week_old"
+        else:
+            log(f"[act] {prefix}: waiting for {did}'s footage")
+            return None
+
+        counts = {"pulled": len(acts), "pulled_by_kind": {}, "candidates": 0, "no_video": 0, "truncated": 0,
+                  "camera_unknown": 0, "video_without_margin": 0, "drawn_by": drawn_by}
+        by_kind: dict[str, int] = defaultdict(int)
+        cands = []
+        for a in acts:
+            kind = str(a.get("kind"))
+            by_kind[kind] += 1
+            chain = _chain(recs.get(did, []), a) if id(a) in timed_ids else []
+            if not chain:
+                counts["no_video"] += 1
+                continue
+            cut = a["last"] > chain[-1]["end"]  # the activity itself runs past the last recording there is
+            counts["truncated"] += cut
+            counts["camera_unknown"] += any(r["camera"] is None for r in chain)
+            counts["video_without_margin"] += chain[0]["start"] > a["start"] - MARGIN_S
+            cands.append({**a, "did": did, "kind": kind, "_chain": chain, "_cut": cut})
+        counts["pulled_by_kind"] = dict(sorted(by_kind.items()))
+        counts["candidates"] = len(cands)
+
+        picks = _sample(cands, n_per_board, random.Random(f"act:{seed}:{facility_id}:{day}:{did}"))
+        items, picked = [], defaultdict(int)
+        for idx, a in enumerate(picks):
+            seen: dict[int, float] = {}
+            for t in a.get("tracks") or []:
+                if isinstance(t, (list, tuple)) and len(t) >= 2 and type(t[0]) is int and _num(t[1]):
+                    seen[t[0]] = min(seen.get(t[0], t[1]), t[1])
+            parts, prev_hi = [], None
+            for j, rec in enumerate(a["_chain"]):
+                tr = tracks_for(did, rec)
+                hi = min(a["last"] + MARGIN_S, rec["end"])
+                lo = a["start"] - MARGIN_S if prev_hi is None else prev_hi  # each part carries on where the last one stopped
+                boxes = _boxes(tr, rec["start"], seen, lo, hi, lo_open=prev_hi is not None) if tr else []
+                parts.append({"video_url": rec["url"], "clip_from": round(max(0, lo - rec["start"]), 3),
+                              "clip_to": round(hi - rec["start"], 3), "boxes": boxes,
+                              "frame_w": tr["w"] if tr else None, "frame_h": tr["h"] if tr else None, "no_box": not boxes})
+                prev_hi = hi
+            row = {k: v for k, v in a.items() if k not in ("_chain", "_cut")}
+            items.append({"i": idx, "did": did, "kind": a["kind"], "expected": expected_answer(a["kind"]), "activity": row,
+                          "truncated": a["_cut"], **parts[0], "parts": parts})
+            picked[a["kind"]] += 1
+        counts["picked"] = dict(sorted(picked.items()))
+        counts["drawn"] = len(items)
+        counts["no_box"] = sum(1 for it in items if all(p["no_box"] for p in it["parts"]))
+        data = {"facility_id": str(facility_id), "day": day, "did": did, "drawn_at": int(now),
+                "n_per_board": n_per_board, "seed": seed, "counts": counts, "items": items}
+        unit = frozen_path(did).parent
+        unit.mkdir(parents=True, exist_ok=True)
+        _atomic_json(frozen_path(did), data)  # written, synced and renamed: a power cut leaves the old file or the whole new one
+        os.chmod(frozen_path(did), 0o444)
+        log(f"[act] {unit.name}: drew {len(items)} of {len(acts)} activities by '{drawn_by}' ({counts['no_video']} without a "
+            f"recording at their start, {counts['truncated']} cut short)")
+        return frozen_path(did)
+
+    written, failed = [], []
+    for did in dids:
+        if did in done_boards:
+            continue
+        try:
+            drawn = draw_board(did)
+        except Exception as e:  # one board's bug must not stop the others; the day stays open for another run
+            log(f"[act] {prefix}: board {did} skipped: {e.__class__.__name__}: {e}")
+            failed.append(did)
+            continue
+        if drawn is not None:
+            written.append(drawn)
+    if final and not failed:
+        close_day()
+    return written
+
+
+# ------------------------------------------------------------------------------------- scoring --
+def _rate(agree: int, scored: int, volume: int = 0) -> dict:
+    return {"agree": agree, "scored": scored, "lower": cp_lower(agree, scored), "volume": volume}
+
+
+def _volumes(counts) -> tuple[dict, int]:
+    """The unit's pulled volume per expected answer (burping counts as feeding), and its total over every name."""
+    vol: dict[str, int] = defaultdict(int)
+    total = 0
+    for kind, n in ((counts or {}).get("pulled_by_kind") or {}).items():
+        total += int(n)
+        e = expected_answer(kind)
+        if e is not None:
+            vol[e] += int(n)
+    return vol, total
+
+
+def tally(frozen: dict, marks: dict) -> dict:
+    """One unit (one board, one day): agreement per answer group (``answer_group``). An answer is scored when the system's name
+    has an expected answer and the reviewer did not say ``cant_tell`` or ``wrong_person``; ``not_with_baby`` is scored (it
+    disagrees with every name). ``lower`` is the one-sided 97.5 % Clopper-Pearson bound: within one board, one day and one
+    group the drawn clips are a uniform random subset of those that had a recording, so it holds for that row, and only there.
+    The overall share weighs each scored group by its pulled volume that day and has no bound; ``covered`` of ``total`` pulled
+    activities are of a scored group."""
+    answers = marks.get("answers") or {}
+    kinds: dict[str, list[int]] = {}
+    out = {"cant_tell": 0, "wrong_person": 0, "not_with_baby": 0, "unscored": 0, "unanswered": 0}
+    unscored_kinds: dict[str, int] = defaultdict(int)
+    for it in frozen["items"]:
+        exp = it.get("expected")
+        if exp is not None:
+            kinds.setdefault(exp, [0, 0])  # listed even when nothing is scored yet
+        else:
+            out["unscored"] += 1
+            unscored_kinds[str(it.get("kind"))] += 1
+        a = answers.get(str(it["i"]))
+        if a is None:
+            out["unanswered"] += 1
+            continue
+        if a in NOT_SCORED:
+            out[a] += 1
+            continue
+        if a == "not_with_baby":
+            out["not_with_baby"] += 1
+        if exp is None:
+            continue
+        kinds[exp][1] += 1
+        kinds[exp][0] += a == exp
+    vol, total = _volumes(frozen.get("counts"))
+    per_kind = {k: _rate(v[0], v[1], vol.get(k, 0)) for k, v in sorted(kinds.items())}
+    used = {k: r for k, r in per_kind.items() if r["scored"] and r["volume"]}
+    covered = sum(r["volume"] for r in used.values())
+    if used:
+        rate = sum(r["volume"] * r["agree"] / r["scored"] for r in used.values()) / covered
+        text = (f"Overall agreement {rate:.1%} (weighted by volume, no bound): each kind counts by how many of its "
+                f"activities this board had that day. {covered} of {total} pulled activities ({covered / total:.0%}) are of "
+                f"a kind with a scored answer; the rest is left out.")
+    else:
+        rate, text = None, f"Overall agreement: nothing scored yet ({total} activities pulled)"
+    return {"did": frozen.get("did"), "per_kind": per_kind, **out, "unscored_kinds": dict(sorted(unscored_kinds.items())),
+            "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+
+
+def pooled(units: list[tuple[dict, dict]]) -> dict:
+    """Finished units (``(frozen, marks)``) pooled over days. NO number here has a bound: days differ in volume and in how many
+    were drawn, so a pool of them is not one random subset. Per board and group: the days' rates (agree / scored) weighted by
+    each day's pulled volume of that group, over the days with something scored. Per group across boards, and overall: the
+    cells' rates weighted by their volume (``volume``: the pulled volume of the days that count; ``pulled``: of all days).
+    ``agree`` and ``scored`` are the plain sums, for reading only. A day with nothing
+    scored for a group does not count for it; what is left out is reported under ``excluded``."""
+    cells: dict[tuple, dict] = {}
+    grand = 0
+    for fz, mk in units:
+        t = tally(fz, mk)
+        grand += t["overall"]["total"]
+        did = str(fz.get("did"))
+        vol, _ = _volumes(fz.get("counts"))
+        for k in set(t["per_kind"]) | set(vol):
+            c = cells.setdefault((did, k), {"did": did, "kind": k, "agree": 0, "scored": 0, "pulled": 0, "volume": 0, "_w": 0.0})
+            c["pulled"] += vol.get(k, 0)  # every day's pulled volume of the group, drawn or not
+            r = t["per_kind"].get(k)
+            if not r:
+                continue
+            c["agree"] += r["agree"]
+            c["scored"] += r["scored"]
+            if r["scored"] and r["volume"]:  # a day that counts: its volume is the weight
+                c["volume"] += r["volume"]
+                c["_w"] += r["volume"] * r["agree"] / r["scored"]
+    rows = [{k: v for k, v in c.items() if k != "_w"} | {"rate": c["_w"] / c["volume"] if c["volume"] else None}
+            for _, c in sorted(cells.items())]
+    used = [c for c in rows if c["rate"] is not None]
+    per_kind: dict[str, dict] = {}
+    for k in sorted({c["kind"] for c in used}):
+        cs = [c for c in used if c["kind"] == k]
+        v = sum(c["volume"] for c in cs)
+        per_kind[k] = {"rate": sum(c["volume"] * c["rate"] for c in cs) / v, "boards": len(cs), "volume": v}
+    covered = sum(c["volume"] for c in used)
+    excluded = {"cells": len(rows) - len(used), "volume": grand - covered, "of": grand}
+    if used:
+        rate = sum(c["volume"] * c["rate"] for c in used) / covered
+        text = (f"Overall agreement {rate:.1%} (weighted by volume, no bound): each day's rate for a board and a group counts by "
+                f"that group's pulled volume that day. {excluded['volume']} of {grand} pulled activities are left out (names this "
+                f"check does not score, or a day, board and group with no scored answer).")
+    else:
+        rate, text = None, "Overall agreement: nothing scored yet"
+    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "overall": {"rate": rate, "text": text}}
+
+
+# ------------------------------------------------------------------------------------- the store --
+class ActStore:
+    """The activity units under ``<verify root>/act``: frozen draws, answers, and where footage comes from."""
+
+    def __init__(self, root: Path, open_video=None):
+        self.root = Path(root) / "act"
+        self.open_video = open_video or default_open_video
+
+    def nights(self) -> list[str]:
+        return sorted((p.name for p in self.root.iterdir() if UNIT_RE.match(p.name) and (p / "frozen.json").exists()),
+                      reverse=True) if self.root.exists() else []
+
+    def frozen(self, night: str) -> dict | None:
+        """The unit's draw; None when there is none, or when frozen.json cannot be read (the list then says "unreadable")."""
+        f = self.root / night / "frozen.json" if UNIT_RE.match(night) else None
+        try:
+            data = json.loads(f.read_text(encoding="utf-8")) if f is not None and f.exists() else None
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) and isinstance(data.get("items"), list) else None
+
+    def marks(self, night: str) -> dict:
+        f = self.root / night / "act_marks.json"
+        if f.exists():
+            m = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(m, dict):
+                return {"answers": dict(m.get("answers") or {}), "done": m.get("done") is True,
+                        "reviewer": str(m.get("reviewer") or ""), "updated_at": m.get("updated_at")}
+        return {"answers": {}, "done": False, "reviewer": "", "updated_at": None}
+
+    def save(self, night: str, frozen: dict, body) -> dict:
+        """One answer (``i`` and ``answer``) and/or ``done: true``. A later answer for the same clip replaces the earlier
+        one in ``act_marks.json``; ``act_marks.log`` keeps every one. Once the unit is done it takes no more answers: the
+        results show what the system said, so an answer after them would no longer be blind."""
+        if not isinstance(body, dict):
+            raise ValueError("the answer must be an object")
+        has_answer = "i" in body or "answer" in body
+        done = body.get("done") is True
+        if not has_answer and not done:
+            raise ValueError("nothing to save")
+        i = body.get("i")
+        if has_answer:
+            if type(i) is not int or not 0 <= i < len(frozen["items"]):
+                raise ValueError(f"bad clip number {i!r}")
+            if body.get("answer") not in OPTION_KEYS:
+                raise ValueError(f"bad answer {body.get('answer')!r}")
+        reviewer = str(body.get("reviewer") or "")[:40]
+        at = int(time.time())
+        with _ACT_LOCK:
+            m = self.marks(night)
+            if has_answer and m["done"]:
+                raise ValueError("this unit is done: its answers can no longer be changed")
+            lines = []
+            if has_answer:
+                lines.append({"at": at, "i": i, "answer": body["answer"], "replaced": m["answers"].get(str(i)),
+                              "reviewer": reviewer or m["reviewer"]})
+                m["answers"][str(i)] = body["answer"]
+            if done and not m["done"]:
+                m["done"] = True
+                lines.append({"at": at, "done": True, "reviewer": reviewer or m["reviewer"]})
+            if lines:
+                m["reviewer"] = reviewer or m["reviewer"]
+                m["updated_at"] = at
+                _atomic_json(self.root / night / "act_marks.json", m)
+                with (self.root / night / "act_marks.log").open("a", encoding="utf-8") as fh:
+                    for line in lines:
+                        fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+        return m
+
+
+# ---------------------------------------------------------------------------------- the pages --
+def page_data(night: str, fz: dict, done: bool = False) -> dict:
+    """What the reviewer's browser receives: for each clip its parts (a clip over a recording's end goes on in the next one), each
+    with its address on this server, start and end, boxes and frame size; and the choices. Never a link to the picture site, the
+    system's name for the activity, the person, the actions, whether the clip was cut, or the expected answer."""
+    items = [{"i": it["i"], "parts": [
+        {"video": f"/act/{night}/video/{it['i']}/{j}", "clip_from": p["clip_from"], "clip_to": p["clip_to"], "boxes": p["boxes"],
+         "frame_w": p.get("frame_w"), "frame_h": p.get("frame_h"), "no_box": bool(p.get("no_box"))}
+        for j, p in enumerate(it["parts"])]} for it in fz["items"]]
+    return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done),
+            "options": [list(o) for o in KIND_OPTIONS], "items": items}
+
+
+def _pct(x) -> str:
+    return "" if x is None else f"{x:.1%}"
+
+
+def _pct_down(x) -> str:
+    """A bound, shown rounded DOWN to 0.1 %: a lower bound must never read higher than it is."""
+    return "" if x is None else f"{math.floor(x * 1000) / 10:.1f}%"
+
+
+def coverage_row(fz: dict) -> dict:
+    """What became of the board's activities that day: pulled, with a recording at their start, without, cut short (the
+    activity itself outlasted its recordings), drawn clips with no box at all, drawn, and by which rule the board was drawn
+    (complete footage, uploads stopped, or the day a week old)."""
+    c = fz.get("counts") or {}
+    return {"pulled": c.get("pulled", 0), "with_video": c.get("candidates", 0), "no_video": c.get("no_video", 0),
+            "truncated": c.get("truncated", 0), "no_box": c.get("no_box", 0), "drawn": c.get("drawn", len(fz.get("items") or [])),
+            "drawn_by": c.get("drawn_by", "")}
+
+
+_COVERAGE_HEAD = "<th>pulled</th><th>with video</th><th>no video</th><th>truncated</th><th>no box</th><th>drawn</th><th>drawn by</th>"
+
+
+def _coverage_cells(fz: dict) -> str:
+    return "".join(f"<td>{html.escape(str(v))}</td>" for v in coverage_row(fz).values())
+
+
+_UNIT_NOTE = ("A group is the reviewer's answer a name agrees with (bathing and supporting in the water are one group, feeding "
+              "and burping are one), or the names this check does not score. The draw takes up to 3 clips of each group while "
+              "there is room (with many groups, not every group gets 3), then fills the rest at random. Within one group of "
+              "one board and day the clips drawn are a uniform random subset of the clips that had a recording at their "
+              "start, so the 97.5 % lower bound holds for that row only. The overall figure weights groups by volume and has "
+              "no bound. \"Can't tell\" and \"the box did not stay on one person\" are not scored.")
+_POOL_NOTE = ("No bound is shown here: days differ in volume and in how many clips were drawn, so a pool of days is not one "
+              "random subset. Bounds appear only on a unit's own page, per group. Each day's rate counts by that day's pulled "
+              "volume of the group; a day, board and group with no scored answer is left out and reported. Figures are pooled "
+              "over days.")
+
+
+def index_html(A: ActStore) -> str:
+    e = html.escape
+    rows, cover, done_units = [], [], []
+    for night in A.nights():
+        fz, mk = A.frozen(night), A.marks(night)
+        if fz is None:  # frozen.json cannot be read: say so, and carry on with the other units
+            rows.append(f"<tr><td colspan=7><a href='/act/{e(night)}'>{e(night)}</a>: <b class=bad>unreadable</b> "
+                        f"<span class=muted>(frozen.json cannot be read{'; it has answers, so it is not redrawn' if mk['answers'] else ''})</span></td></tr>")
+            continue
+        n = len(fz["items"])
+        answered = len(mk["answers"])
+        if mk["done"]:
+            done_units.append((fz, mk))
+            state = "done"
+            res = f"<a href='/act/{e(night)}/results'>results</a>"
+        else:
+            state = f"{answered} of {n} answered" if answered else "not started"
+            res = "<span class=muted>shown when done</span>"
+        rows.append(f"<tr><td><a href='/act/{e(night)}'>{e(fz['day'])}</a></td><td>{e(str(fz.get('facility_id') or ''))}</td>"
+                    f"<td>{e(str(fz.get('did') or ''))}</td><td>{answered} of {n}</td><td>{e(state)}</td><td>{res}</td>"
+                    f"<td class=muted>{e(mk['reviewer'])}</td></tr>")
+        cover.append(f"<tr><td>{e(fz['day'])}</td><td>{e(str(fz.get('did') or ''))}</td>{_coverage_cells(fz)}</tr>")
+    p = pooled(done_units)
+    cell_rows = "".join(
+        f"<tr><td>{e(c['did'])}</td><td>{e(c['kind'])}</td><td>{c['agree']}</td><td>{c['scored']}</td>"
+        f"<td>{_pct(c['rate'])}</td><td>{c['pulled']}</td><td>{c['volume']}</td></tr>"
+        for c in p["cells"]) or "<tr><td colspan=7 class=muted>no finished units yet</td></tr>"
+    kind_rows = "".join(f"<tr><td>{e(k)}</td><td>{_pct(r['rate'])}</td><td>{r['boards']}</td><td>{r['volume']}</td></tr>"
+                        for k, r in p["per_kind"].items()) or "<tr><td colspan=4 class=muted>none</td></tr>"
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check</title>{_STYLE}</head>
+<body><main><p><a href="/">← nightly name check</a></p><h2>Activity check</h2>
+<p class=muted>Each morning, for each board, a random sample of yesterday's activities the cameras saw. Open a unit, watch each
+clip, and say what the person in the red box is doing. Then press "Mark done": results appear only after that, and a done
+unit takes no more answers.</p>
+<table><tr><th>day</th><th>facility</th><th>board</th><th>answered</th><th>status</th><th>result</th><th>reviewer</th></tr>{''.join(rows)}</table>
+<h3>What became of each board's day</h3>
+<table><tr><th>day</th><th>board</th>{_COVERAGE_HEAD}</tr>{''.join(cover)}</table>
+<h3>All finished units, by board and answer group (pooled over days)</h3>
+<table><tr><th>board</th><th>group</th><th>agree</th><th>scored</th><th>agreeing (weighted by volume, no bound)</th><th>pulled (all days)</th><th>pulled on days with a scored answer (the weight)</th></tr>{cell_rows}</table>
+<h3>By group, across boards</h3>
+<table><tr><th>group</th><th>agreeing (weighted by volume, no bound)</th><th>boards</th><th>pulled</th></tr>{kind_rows}</table>
+<p><b>{e(p['overall']['text'])}</b></p>
+<p class=muted>{e(_POOL_NOTE)}</p>
+</main></body></html>"""
+
+
+def results_html(night: str, fz: dict, mk: dict) -> str:
+    e = html.escape
+    t = tally(fz, mk)
+    body = "".join(f"<tr><td>{e(k)}</td><td>{r['agree']}</td><td>{r['scored']}</td>"
+                   f"<td>{_pct(r['agree'] / r['scored'] if r['scored'] else None)}</td><td>{_pct_down(r['lower'])}</td>"
+                   f"<td>{r['volume']}</td></tr>" for k, r in t["per_kind"].items()) \
+        or "<tr><td colspan=6 class=muted>none</td></tr>"
+    miss = "".join(f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(str(mk['answers'].get(str(it['i']))))}</td></tr>"
+                   for it in fz["items"]
+                   if it.get("expected") is not None and mk["answers"].get(str(it["i"])) not in (None, *NOT_SCORED, it["expected"]))
+    other = " · ".join(f"{e(k)} {t[k]}" for k in ("not_with_baby", "wrong_person", "cant_tell", "unanswered"))
+    unscored = ", ".join(f"{e(k)} {n}" for k, n in t["unscored_kinds"].items()) or "none"
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
+<body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
+<p><b>{e(t['overall']['text'])}</b></p>
+<h3>What became of the day</h3>
+<table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
+<h3>By answer group</h3>
+<table><tr><th>group</th><th>agree</th><th>scored</th><th>share agreeing</th><th>at least (97.5 %, rounded down)</th><th>pulled that day</th></tr>{body}</table>
+<p class=muted>{e(_UNIT_NOTE)}</p>
+<p class=muted>Not scored or counted apart: {other} · activity names this check does not score: {e(unscored)}.
+"Not with the baby" counts against the system.</p>
+<h3>Where the answer differed</h3>
+<table><tr><th>clip</th><th>system said</th><th>reviewer said</th></tr>{miss or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>
+</main></body></html>"""
+
+
+def night_html(data: dict) -> str:
+    return _NIGHT.replace("__DATA__", _js(data))
+
+
+_NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check</title>""" + _STYLE + """
+<style>
+.stage{position:relative;display:inline-block;max-width:100%;background:#000;border-radius:6px;margin-top:8px}
+#v{display:block;max-width:100%;max-height:62vh;background:#000}
+#c{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+.choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(14em,1fr));gap:6px;margin:10px 0}
+.choices button{text-align:left;padding:8px 12px;font-size:15px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}
+.choices button.on{outline:3px solid var(--accent)}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.bar button{padding:5px 12px;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}
+.bar button.on{outline:2px solid var(--accent)}
+#status.bad{color:var(--bad)}
+</style></head><body><main>
+<div class="bar"><a href="/act">← all units</a><b id="title"></b><span id="progress"></span>
+<label class="muted">Your name <input id="reviewer" maxlength="40" style="width:9em"></label><span id="status" class="muted"></span></div>
+<p class="muted">Watch the clip: a red box is drawn around one person. What is that person doing?
+If the box stays on one person, answer by what THAT person is doing, even if someone else is doing the care.
+If the box is empty, loses the person or jumps to someone else, use the answer about the box. Keys: 1–9 and 0 pick an answer, ← → move, space replays.</p>
+<p class="muted" id="donenote" hidden>This unit is marked done: its answers can no longer be changed.</p>
+<div class="stage"><video id="v" muted playsinline preload="auto"></video><canvas id="c"></canvas></div>
+<div class="bar"><button id="replay">↻ Replay</button><button id="toggle">Pause</button><span class="muted">Speed</span>
+<span id="rates"></span></div>
+<p class="bad" id="vnote" hidden></p>
+<p class="muted" id="nobox" hidden>No box is available for this clip. If you cannot tell who it is, answer "看不清".</p>
+<div class="choices" id="choices"></div>
+<div class="bar"><button id="prev">← Back</button><button id="next">Next →</button><button id="done">Mark done</button></div>
+<script>
+const D = __DATA__;
+const $ = id => document.getElementById(id);
+const v = $("v"), c = $("c"), ctx = c.getContext("2d");
+let cur = 0, part = 0, switching = false, finished = false, answers = {}, loaded = false, rate = 1;
+const FROM_START = "▶ play from the start of the clip";
+$("title").textContent = "Activity check " + D.day;
+function status(t, bad){ $("status").textContent = t; $("status").className = bad ? "bad" : "muted"; }
+function item(){ return D.items[cur]; }
+function P(){ return item().parts[part]; }  // a clip over a recording's end goes on in the next one: its parts, in order
+D.items.forEach(it => it.parts.forEach(p => p.boxes.sort((a, b) => a[0] - b[0])));
+D.options.forEach((o, k) => { const b = document.createElement("button"); b.textContent = (k < 9 ? k + 1 : 0) + ". " + o[1]; b.dataset.v = o[0];
+  b.onclick = () => { b.blur(); answer(o[0]); }; $("choices").appendChild(b); });
+[1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
+  b.onclick = () => { rate = r; v.playbackRate = r; marks(); }; $("rates").appendChild(b); });
+function marks(){ document.querySelectorAll("#choices button").forEach(b => b.classList.toggle("on", answers[String(item().i)] === b.dataset.v));
+  document.querySelectorAll("#rates button").forEach(b => b.classList.toggle("on", Number(b.dataset.r) === rate));
+  $("progress").textContent = "Clip " + (cur + 1) + " of " + D.n + " · " + Object.keys(answers).length + " answered"; }
+function begin(){ switching = false; finished = false; $("vnote").hidden = true; const p = P(); v.currentTime = p.clip_from; v.playbackRate = rate;
+  v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
+function setPart(k){ part = k; switching = true; ctx.clearRect(0, 0, c.width, c.height); v.src = P().video; v.muted = true; $("nobox").hidden = !P().no_box; }
+function finish(){ finished = true; v.pause(); $("toggle").textContent = FROM_START; }  // the clip is over, though the file may be shorter than its end
+function load(){ v.pause(); setPart(0); marks(); }
+function replay(){ finished = false; if (part !== 0) setPart(0); else begin(); }  // the first part again; the speed carries over
+v.addEventListener("loadedmetadata", begin);
+v.addEventListener("ended", () => { if (!switching && part < item().parts.length - 1) setPart(part + 1); else finish(); });
+v.addEventListener("error", () => { switching = false; v.pause(); $("toggle").textContent = "Play"; $("vnote").hidden = false;
+  $("vnote").textContent = "这一段录像打不开。看不清的话，请选「看不清」作答。（This part of the footage cannot be played; if you cannot tell, answer 看不清.）"; });
+$("replay").onclick = replay;
+$("toggle").onclick = () => { if (finished) replay();  // an ended clip starts again at the first part's clip start, never at 0:00 of a file
+  else if (v.paused) { v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
+  else { v.pause(); $("toggle").textContent = "Play"; } };
+function nearest(bs, t){ let lo = 0, hi = bs.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (bs[m][0] < t) lo = m + 1; else hi = m; }
+  let best = bs[lo]; if (lo > 0 && Math.abs(bs[lo - 1][0] - t) < Math.abs(best[0] - t)) best = bs[lo - 1];
+  return Math.abs(best[0] - t) <= 0.5 ? best : null; }
+// The box is drawn where the picture is shown: the video keeps its shape inside its element, so scale from the frame the
+// boxes were measured in to the displayed picture, plus the bars on either side.
+function draw(it){ const w = v.clientWidth, h = v.clientHeight;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  ctx.clearRect(0, 0, w, h);
+  if (!it.boxes.length || !v.videoWidth) return;
+  const b = nearest(it.boxes, v.currentTime); if (!b) return;
+  const fw = it.frame_w || v.videoWidth, fh = it.frame_h || v.videoHeight, ar = v.videoWidth / v.videoHeight;
+  let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
+  const ox = (w - dw) / 2, oy = (h - dh) / 2, sx = dw / fw, sy = dh / fh;
+  ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 3;
+  ctx.strokeRect(ox + b[1] * sx, oy + b[2] * sy, (b[3] - b[1]) * sx, (b[4] - b[2]) * sy); }
+function tick(){ const it = item();
+  if (it && !switching && v.readyState > 0) { const p = P();
+    if (!v.paused && v.currentTime >= p.clip_to) {
+      if (part < it.parts.length - 1) { setPart(part + 1); requestAnimationFrame(tick); return; }  // on into the next recording
+      v.currentTime = p.clip_to; finish(); }
+    draw(p); }
+  requestAnimationFrame(tick); }
+async function post(body){ const r = await fetch("/act/" + D.night + "/marks", {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Review": "1"}, body: JSON.stringify(Object.assign({reviewer: $("reviewer").value}, body))});
+  if (!r.ok) throw new Error(await r.text()); return r.json(); }
+async function answer(key){ if (D.done) return; if (!loaded) { status("Still loading saved answers…", true); return; }
+  const k = String(item().i), before = answers[k]; answers[k] = key; marks();
+  try { await post({i: item().i, answer: key}); status("Saved"); }
+  catch (e) { if (before === undefined) delete answers[k]; else answers[k] = before; marks(); status("Not saved: " + e.message, true); return; }
+  if (cur < D.n - 1) { cur++; load(); } }
+$("prev").onclick = () => { if (cur > 0) { cur--; load(); } };
+$("next").onclick = () => { if (cur < D.n - 1) { cur++; load(); } };
+$("done").onclick = async () => { const left = D.n - Object.keys(answers).length;
+  if (left && !confirm(left + " clip(s) have no answer. Mark this unit done anyway? It takes no more answers after that.")) return;
+  try { await post({done: true}); location.href = "/act"; } catch (e) { status("Not saved: " + e.message, true); } };
+$("reviewer").onchange = () => { try { localStorage.setItem("reviewer", $("reviewer").value); } catch (e) {} };
+try { $("reviewer").value = localStorage.getItem("reviewer") || ""; } catch (e) {}
+document.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT") return; const k = ev.key;
+  if (k === "ArrowLeft") return $("prev").onclick(); if (k === "ArrowRight") return $("next").onclick();
+  if (k === " ") { ev.preventDefault(); return replay(); }
+  if (/^[0-9]$/.test(k)) { const o = D.options[k === "0" ? 9 : Number(k) - 1]; if (o) answer(o[0]); } });
+fetch("/act/" + D.night + "/marks").then(r => r.json()).then(m => { answers = m.answers || {}; if (!$("reviewer").value) $("reviewer").value = m.reviewer || "";
+  loaded = true; const first = D.items.findIndex(it => !(String(it.i) in answers)); cur = first < 0 ? 0 : first; load();
+  })
+  .catch(() => status("Could not load saved answers; reload the page", true));
+if (D.done) { $("choices").hidden = true; $("done").hidden = true; $("donenote").hidden = false; }
+if (D.n) { load(); tick(); } else { $("choices").textContent = "Nothing was drawn for this unit."; }
+</script></main></body></html>"""
+
+
+# ------------------------------------------------------------------------------ the footage route --
+def serve_video(h, A: ActStore, url) -> None:
+    """One drawn clip part's footage streamed from the picture site, with the browser's ``Range`` passed on so it can seek.
+    ``url`` is that part's own ``video_url`` from ``frozen.json``; the link check stays as a second guard against a
+    hand-edited file."""
+    if not video_url_ok(url):
+        return h._send(403, b"refused", "text/plain")
+    rng = h.headers.get("Range")
+    rng = rng.strip() if rng is not None and _RANGE.fullmatch(rng.strip()) else None  # one plain range, else from the start
+    try:
+        up = A.open_video(url, rng)
+        status = getattr(up, "status", 200)
+        if status not in (200, 206, 416):
+            up.close()
+            return h._send(502, b"footage could not be fetched", "text/plain")
+    except Exception:
+        return h._send(502, b"footage could not be fetched", "text/plain")
+    try:
+        h.send_response(status)
+        h.send_header("Content-Type", "video/mp4")
+        h.send_header("Accept-Ranges", "bytes")
+        for name in ("Content-Length", "Content-Range"):
+            if up.headers.get(name):
+                h.send_header(name, up.headers.get(name))
+        if not up.headers.get("Content-Length"):
+            h.close_connection = True
+        h.send_header("Cache-Control", "private, max-age=3600")
+        h.send_header("X-Content-Type-Options", "nosniff")
+        h.send_header("Referrer-Policy", "no-referrer")
+        h.end_headers()
+        while True:
+            chunk = up.read(1 << 16)  # never the whole file in memory
+            if not chunk:
+                break
+            h.wfile.write(chunk)
+    except (BrokenPipeError, ConnectionResetError):  # the browser seeked away
+        h.close_connection = True
+    finally:
+        up.close()
+
+
+def handle_get(h, A: ActStore, parts: list[str]) -> None:
+    if parts == ["act"]:
+        return h._send(200, index_html(A).encode(), "text/html; charset=utf-8")
+    if parts[0] != "act" or len(parts) not in (2, 3, 5):
+        return h._send(404, b"not found", "text/plain")
+    fz = A.frozen(parts[1])
+    if fz is None:
+        return h._send(404, b"no such night", "text/plain")
+    if len(parts) == 5:  # /act/<unit>/video/<i>/<j>: that clip's part j footage, nothing else
+        if parts[2] != "video" or not _ITEM_NO.fullmatch(parts[3]) or not _ITEM_NO.fullmatch(parts[4]):
+            return h._send(404, b"not found", "text/plain")
+        i, j = int(parts[3]), int(parts[4])
+        items = fz["items"]
+        if i >= len(items) or items[i].get("i") != i or j >= len(items[i].get("parts") or []):
+            return h._send(404, b"no such clip", "text/plain")
+        return serve_video(h, A, items[i]["parts"][j].get("video_url"))
+    if len(parts) == 2:
+        return h._send(200, night_html(page_data(parts[1], fz, A.marks(parts[1])["done"])).encode(), "text/html; charset=utf-8")
+    if parts[2] == "marks":
+        return h._json(200, A.marks(parts[1]))
+    if parts[2] == "results":
+        mk = A.marks(parts[1])
+        if not mk["done"]:
+            return h._send(403, b"results are shown when the night is marked done", "text/plain")
+        return h._send(200, results_html(parts[1], fz, mk).encode(), "text/html; charset=utf-8")
+    return h._send(404, b"not found", "text/plain")
+
+
+def handle_post(h, A: ActStore, parts: list[str]) -> None:
+    """``POST /act/<night>/marks``: one answer, or ``done``. The caller has checked the host name and the review header."""
+    fz = A.frozen(parts[1])
+    if fz is None:
+        return h._send(404, b"no such night", "text/plain")
+    raw = h.headers.get("Content-Length")
+    if raw is None or not re.fullmatch(r"[0-9]{1,9}", raw.strip()):  # a missing, negative or odd length: nothing is read
+        return h._json(400, {"error": "a plain Content-Length is required"})
+    size = int(raw)
+    if size > MAX_POST:
+        return h._send(413, b"too large", "text/plain")
+    try:
+        out = A.save(parts[1], fz, json.loads(h.rfile.read(size) or b"{}"))
+    except (ValueError, json.JSONDecodeError) as e:
+        return h._json(400, {"error": str(e)})
+    return h._json(200, out)

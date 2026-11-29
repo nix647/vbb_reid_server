@@ -1,0 +1,1447 @@
+"""The activity check page (#67): the daily draw of camera-seen activities (one unit per board and day), the clip and box a
+reviewer sees, the blind answers, and the per-kind tally. Made-up ids only: no real person, picture or footage is here."""
+
+from __future__ import annotations
+
+import gzip
+import html
+import http.client
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from vbb_reid_server import act
+from vbb_reid_server.api import BackendClient
+from vbb_reid_server.cli import main
+from vbb_reid_server.metrics import cp_lower
+from vbb_reid_server.verify import IMAGE_PREFIX, Store, make_handler
+
+DAY = "2026-11-27"
+UNIT = f"5_{DAY}_73"
+TOKEN = "t" * 24
+SOON = date(2026, 11, 28)   # the morning after DAY: footage may still be uploading
+LATE = date(2026, 12, 31)   # long after: every board is drawn whatever has arrived
+
+
+# ------------------------------------------------------------------------------ builders --
+def vurl(did, name):
+    return f"{IMAGE_PREFIX}evidence/{did}/{DAY}/{name}.mp4"
+
+
+def turl(did, name):
+    return f"{IMAGE_PREFIX}evidence/{did}/{DAY}/{name}.tracks.jsonl.gz"
+
+
+def activity(i, did="73", kind="holding", start=1000, last=1100, tracks=((12, 1001.0),), **kw):
+    row = {"activity_id": str(i), "did": did, "camera": "wide", "room_id": 9, "kind": kind, "actor_key": f"p:actor{i}",
+           "person_id": f"person-{i}-secret", "start": start, "last": last, "windows": 3, "cont": False,
+           "tracks": [[t, s] for t, s in tracks], "actions": {"holding": 3}, "away": {"chores": 1}, "prov": "m|p",
+           "settled": "person"}
+    row.update(kw)
+    return row
+
+
+def footage(did, session, start, end, camera="wide"):
+    return {"did": did, "kind": "footage", "camera": camera, "url": vurl(did, session), "session_id": session,
+            "start_ts_wall": start, "end_ts_wall": end, "file_size": 5, "tracks_frames": 9}
+
+
+def tracks_row(did, session, url=None, camera="wide"):
+    return {"did": did, "kind": "tracks", "camera": camera, "url": url or turl(did, session), "session_id": session,
+            "start_ts_wall": None, "end_ts_wall": None, "file_size": 5, "tracks_frames": 9}
+
+
+def tracks_file(frames, *, frame_w=1920, frame_h=1080, start=0.0):
+    lines = [{"kind": "header", "v": 1, "session_id": "s", "camera_name": "wide", "frame_w": frame_w, "frame_h": frame_h,
+              "start_ts_wall": start}]
+    for f in frames:
+        lines.append({"kind": "frame", **f})
+    lines.append({"kind": "end", "frames": len(frames), "dropped": 0})
+    return gzip.compress("\n".join(json.dumps(x) for x in lines).encode())
+
+
+def frame(ts, ids=(12,), box=(100, 200, 300, 600), **kw):
+    return {"ts": ts, "people": [{"track_id": i, "box": list(box)} for i in ids], **kw}
+
+
+class FakeClient:
+    def __init__(self, activities, media):
+        self.activities, self.media, self.calls = activities, media, []
+
+    def pull_activities(self, facility_id, day):
+        self.calls.append(("activities", facility_id, day))
+        return [dict(a) for a in self.activities]
+
+    def pull_media(self, facility_id, day):
+        self.calls.append(("media", facility_id, day))
+        return [dict(m) for m in self.media]
+
+
+class Files:
+    """A fake CDN: url -> bytes. Records every url asked for; an unknown one is an OSError, as a dead link is."""
+
+    def __init__(self, files=None):
+        self.files, self.asked = dict(files or {}), []
+
+    def __call__(self, url):
+        self.asked.append(url)
+        if url not in self.files:
+            raise OSError("not found")
+        return self.files[url]
+
+
+class Log(list):
+    def __call__(self, *a):
+        self.append(" ".join(str(x) for x in a))
+
+
+def build(tmp_path, activities, media, files=None, today=LATE, day=DAY, log=None, **kw):
+    client = FakeClient(activities, media)
+    fetch = files if isinstance(files, Files) else Files(files)
+    paths = act.build(client, tmp_path / "verify", 5, day, fetch=fetch, log=log if log is not None else (lambda *_: None), today=today, **kw)
+    return paths, client, fetch
+
+
+def unit_dir(tmp_path, did="73", day=DAY):
+    return tmp_path / "verify" / "act" / f"5_{day}_{did}"
+
+
+def unit_of(tmp_path, did="73", day=DAY):
+    f = unit_dir(tmp_path, did, day) / "frozen.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+
+
+def one(tmp_path, a, media, files=None, **kw):
+    """A day with this one activity: -> (its unit, its item or None). Drawn at once (the day is long past)."""
+    build(tmp_path, [a], media, files, **kw)
+    fz = unit_of(tmp_path, a["did"])
+    return fz, next((it for it in fz["items"] if it["activity"]["activity_id"] == a["activity_id"]), None)
+
+
+# ----------------------------------------------------------------------------- the draw --
+def big_night():
+    acts, i = [], 0
+    for did, kinds in (("73", [("holding", 40), ("bathing", 25), ("feeding", 2), ("changing", 1), ("dressing", 1),
+                               ("soothing", 2)]), ("74", [("nearby", 7)])):
+        for kind, n in kinds:
+            for _ in range(n):
+                acts.append(activity(i, did=did, kind=kind, start=10000 + i * 100, last=10060 + i * 100))
+                i += 1
+    return acts, [footage("73", "S73", 0, 100000), footage("74", "S74", 0, 100000)]
+
+
+def test_one_unit_per_board_and_day_with_its_own_folder(tmp_path):
+    acts, media = big_night()
+    paths, client, _ = build(tmp_path, acts, media)
+    assert sorted(p.parent.name for p in paths) == [f"5_{DAY}_73", f"5_{DAY}_74"]
+    assert [c[0] for c in client.calls] == ["activities", "media"]  # pulled once for the day, whatever the boards
+    assert unit_of(tmp_path, "73")["did"] == "73" and unit_of(tmp_path, "74")["did"] == "74"
+
+
+def test_a_board_gets_at_most_n_and_every_kind_gets_its_minimum_of_three(tmp_path):
+    acts, media = big_night()
+    for seed in range(1, 7):  # a lucky draw must not let a missing minimum pass
+        build(tmp_path / str(seed), acts, media, seed=seed)
+        items = unit_of(tmp_path / str(seed), "73")["items"]
+        assert len(items) == 20 and len(unit_of(tmp_path / str(seed), "74")["items"]) == 7, seed
+        kinds = Counter(it["kind"] for it in items)
+        assert (kinds["feeding"], kinds["changing"], kinds["dressing"], kinds["soothing"]) == (2, 1, 1, 2), seed
+        assert kinds["holding"] >= 3 and kinds["bathing"] >= 3, seed
+
+
+def test_n_per_board_is_honoured(tmp_path):
+    acts, media = big_night()
+    build(tmp_path, acts, media, n_per_board=5)
+    assert [len(unit_of(tmp_path, d)["items"]) for d in ("73", "74")] == [5, 5]
+
+
+def test_the_draw_is_seeded_and_stable(tmp_path):
+    acts, media = big_night()
+    ids = lambda p: [it["activity"]["activity_id"] for it in unit_of(p)["items"]]  # noqa: E731
+    build(tmp_path / "a", acts, media, seed=3)
+    build(tmp_path / "b", acts, media, seed=3)
+    build(tmp_path / "c", acts, media, seed=4)
+    assert ids(tmp_path / "a") == ids(tmp_path / "b") and ids(tmp_path / "a") != ids(tmp_path / "c")
+    assert [it["i"] for it in unit_of(tmp_path / "a")["items"]] == list(range(20))
+
+
+def test_a_final_day_is_never_asked_about_again(tmp_path):
+    acts, media = big_night()
+    paths, client, _ = build(tmp_path, acts, media)  # a long-past day: drawn whatever has arrived
+    before = {p: p.read_bytes() for p in paths}
+    assert all(not os.access(p, os.W_OK) for p in paths)  # read-only, like the nightly page's frozen.json
+    assert (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()
+    again = FakeClient(acts[:3] + [activity(999, did="80")], media)  # the backend now says something else, and a new board
+    out = act.build(again, tmp_path / "verify", 5, DAY, fetch=Files(), log=lambda *_: None, today=LATE, seed=99)
+    assert out == [] and again.calls == []  # not even asked
+    assert {p: p.read_bytes() for p in paths} == before
+
+
+def test_the_counts_of_a_unit(tmp_path):
+    acts = [activity(1, kind="holding"), activity(2, kind="burping", start=2000, last=2100),
+            activity(3, kind="holding", start=500000, last=500100)]  # in no recording
+    build(tmp_path, acts, [footage("73", "S", 0, 100000)])
+    fz = unit_of(tmp_path)
+    c = fz["counts"]
+    assert (c["pulled"], c["candidates"], c["no_video"], c["truncated"], c["camera_unknown"]) == (3, 2, 1, 0, 0)
+    assert (c["no_box"], c["drawn"]) == (2, 2)  # no tracks file: both drawn clips have no box
+    assert c["pulled_by_kind"] == {"holding": 2, "burping": 1} and c["picked"] == {"holding": 1, "burping": 1}
+    assert fz["drawn_at"] > 0 and (fz["did"], fz["day"], fz["facility_id"]) == ("73", DAY, "5")
+
+
+# ----------------------------------------------------------------- strata by expected answer --
+def test_names_that_mean_the_same_answer_are_one_group_and_the_rest_are_unscored():
+    g = act.answer_group
+    assert g("bathing") == g("supporting_in_water") == "bath" and g("burping") == g("feeding") == "feeding"
+    assert g("chores") == g("walking") == g("") == "unscored"
+
+
+def test_the_draw_is_uniform_within_each_answer_group():
+    cands, i = [], 0
+    for kind, n in (("bathing", 30), ("supporting_in_water", 3), ("holding", 100), ("nearby", 100)):
+        for _ in range(n):
+            cands.append({"activity_id": str(i), "kind": kind})
+            i += 1
+    inc, rounds = Counter(), 2000
+    for seed in range(rounds):
+        for a in act._sample(cands, 20, random.Random(seed)):
+            inc[a["kind"]] += 1
+    p_bathing, p_supporting = inc["bathing"] / rounds / 30, inc["supporting_in_water"] / rounds / 3
+    assert abs(p_bathing - p_supporting) < 0.03, (p_bathing, p_supporting)  # one 'bath' group: every member as likely
+
+
+def test_eight_groups_get_up_to_three_each_while_there_is_room(tmp_path):
+    kinds = ("holding", "changing", "feeding", "bathing", "dressing", "soothing", "nearby", "chores")  # 8 groups
+    acts = [activity(i * 10 + k, kind=kind, start=10000 + (i * 10 + k) * 100, last=10060 + (i * 10 + k) * 100)
+            for k, kind in enumerate(kinds) for i in range(6)]
+    for seed in range(1, 5):
+        build(tmp_path / str(seed), acts, [footage("73", "S", 0, 10 ** 6)], seed=seed)
+        groups = Counter(act.answer_group(it["kind"]) for it in unit_of(tmp_path / str(seed))["items"])
+        assert sum(groups.values()) == 20 and set(groups) == set(map(act.answer_group, kinds)), seed
+        assert all(2 <= n <= 3 for n in groups.values()), (seed, groups)  # 8 x 3 = 24 > 20: not every group gets three
+
+
+# --------------------------------------------------------------- when a board's day is ready --
+T0 = 1_800_000_000
+HOURS = 3600
+
+
+def held_media(did="73", tracks=True, camera="wide"):
+    """Recordings that hold both starts of ``two_starts()``, with their tracks files' rows."""
+    m = [footage(did, "S1", 900, 2000, camera), footage(did, "S2", 2900, 4000, camera)]
+    return m + ([tracks_row(did, "S1", camera=camera), tracks_row(did, "S2", camera=camera)] if tracks else [])
+
+
+def two_starts(did="73"):
+    return [activity(1, did=did, start=1000, last=1100), activity(2, did=did, start=3000, last=3100)]
+
+
+def test_a_board_is_ready_when_every_start_is_held_and_has_its_tracks_file(tmp_path):
+    paths, _, _ = build(tmp_path, two_starts(), held_media(), today=SOON, now=T0)
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_73"]
+
+
+def test_a_missing_tracks_row_or_recording_or_camera_keeps_a_board_waiting(tmp_path):
+    log = Log()
+    for name, media in (("no_tracks", held_media(tracks=False)),
+                        ("one_tracks", held_media()[:3]),                                    # S2's tracks row is not up
+                        ("last_only", [footage("73", "S2", 2900, 4000), tracks_row("73", "S2")]),  # the small last one first
+                        ("other_camera", held_media(camera="wide_door"))):
+        paths, _, _ = build(tmp_path / name, two_starts(), media, today=SOON, now=T0, log=log)
+        assert paths == [] and unit_of(tmp_path / name) is None, name
+    assert any("waiting for 73's footage" in line for line in log)
+
+
+def test_the_last_recording_being_up_does_not_make_a_board_ready(tmp_path):
+    acts = [activity(k, start=1000 + k * 2000, last=1100 + k * 2000) for k in range(10)]  # one per 30-minute segment
+    media = [footage("73", "last", 1000 + 9 * 2000 - 100, 1000 + 9 * 2000 + 1700), tracks_row("73", "last")]
+    paths, _, _ = build(tmp_path, acts, media, today=SOON, now=T0)
+    assert paths == [] and unit_of(tmp_path) is None
+    # the rest arrives overnight; the board is then complete and is drawn with all of it
+    full = media + [x for k in range(9) for x in (footage("73", f"s{k}", 900 + k * 2000, 2700 + k * 2000), tracks_row("73", f"s{k}"))]
+    build(tmp_path, acts, full, today=date(2026, 11, 29), now=T0 + 86400)
+    assert unit_of(tmp_path)["counts"]["no_video"] == 0
+
+
+def test_a_board_whose_uploads_have_stopped_is_drawn_on_a_later_run(tmp_path):
+    media = held_media(tracks=False)  # its tracks files never come
+    day = tmp_path / "verify" / "act"
+    paths, c1, _ = build(tmp_path, two_starts(), media, today=SOON, now=T0)
+    assert paths == [] and json.loads((day / f"5_{DAY}.media.json").read_text())["73"]["n"] == 2  # the first run only records
+    assert build(tmp_path, two_starts(), media, today=SOON, now=T0 + HOURS)[0] == []  # the same set, but only an hour on
+    paths, _, _ = build(tmp_path, two_starts(), media, today=SOON, now=T0 + 20 * HOURS)  # unchanged since first seen
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_73"]
+
+
+def test_a_changed_set_of_uploads_starts_the_wait_again(tmp_path):
+    media = held_media(tracks=False)
+    build(tmp_path, two_starts(), media, today=SOON, now=T0)
+    more = media + [footage("73", "S3", 5000, 6000)]  # another file arrived
+    assert build(tmp_path, two_starts(), more, today=SOON, now=T0 + 20 * HOURS)[0] == []
+    assert build(tmp_path, two_starts(), more, today=SOON, now=T0 + 24 * HOURS)[0] == []  # only 4 h since the change
+    assert len(build(tmp_path, two_starts(), more, today=SOON, now=T0 + 41 * HOURS)[0]) == 1
+
+
+def test_a_board_with_no_uploads_at_all_is_not_taken_for_stable(tmp_path):
+    for k in range(3):
+        assert build(tmp_path, two_starts(), [], today=SOON, now=T0 + k * 24 * HOURS)[0] == []
+
+
+def test_a_week_old_day_is_drawn_whatever_has_arrived(tmp_path):
+    media = held_media(tracks=False)
+    build(tmp_path / "six", two_starts(), media, today=date(2026, 12, 3), now=T0)   # 6 days after: still waiting
+    assert unit_of(tmp_path / "six") is None
+    build(tmp_path / "seven", two_starts(), [], today=date(2026, 12, 4), now=T0)    # 7 days after: draw, nothing to show
+    fz = unit_of(tmp_path / "seven")
+    assert fz["items"] == [] and fz["counts"]["pulled"] == 2 and fz["counts"]["no_video"] == 2  # frozen: no more retries
+
+
+def test_the_other_boards_do_not_wait_for_a_late_one(tmp_path):
+    acts = two_starts("73") + two_starts("74")
+    paths, _, _ = build(tmp_path, acts, held_media("73"), today=SOON, now=T0)
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_73"] and unit_of(tmp_path, "74") is None
+
+
+# -------------------------------------------------------------------------------- settling --
+def test_a_young_day_asks_for_activities_every_time_and_for_footage_only_while_a_board_is_unfrozen(tmp_path):
+    acts = two_starts()
+    build(tmp_path, acts, held_media(), today=SOON, now=T0)
+    again = FakeClient(acts, held_media())
+    assert act.build(again, tmp_path / "verify", 5, DAY, fetch=Files(), log=lambda *_: None, today=SOON, now=T0) == []
+    assert [c[0] for c in again.calls] == ["activities"]  # the day is open, so activities; every board is frozen: no media
+    assert not (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()
+
+
+def test_a_board_missing_from_the_first_pull_is_drawn_when_it_shows_up(tmp_path):
+    media = held_media("73") + held_media("74")
+    build(tmp_path, two_starts("73"), media, today=SOON, now=T0)  # 74's activities were not rebuilt yet
+    assert unit_of(tmp_path, "74") is None
+    paths, client, _ = build(tmp_path, two_starts("73") + two_starts("74"), media, today=date(2026, 11, 29), now=T0 + 86400)
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_74"] and [c[0] for c in client.calls] == ["activities", "media"]
+
+
+def test_a_final_day_draws_what_is_drawable_then_is_closed(tmp_path):
+    acts = two_starts("73") + two_starts("74")
+    paths, client, _ = build(tmp_path, acts, held_media("73"), today=date(2026, 12, 4), now=T0)
+    assert sorted(p.parent.name for p in paths) == [f"5_{DAY}_73", f"5_{DAY}_74"]
+    assert (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()
+    last = FakeClient(acts, held_media("73"))
+    assert act.build(last, tmp_path / "verify", 5, DAY, fetch=Files(), log=lambda *_: None, today=date(2026, 12, 5)) == []
+    assert last.calls == []
+
+
+def test_a_final_day_with_nothing_is_closed_without_asking_for_footage(tmp_path):
+    client = FakeClient([], [])
+    assert act.build(client, tmp_path / "verify", 5, DAY, fetch=Files(), log=lambda *_: None, today=date(2026, 12, 4)) == []
+    assert [c[0] for c in client.calls] == ["activities"] and (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()
+    young = FakeClient([], [])
+    for _ in range(2):
+        act.build(young, tmp_path / "young", 5, DAY, fetch=Files(), log=lambda *_: None, today=SOON)
+    assert [c[0] for c in young.calls] == ["activities", "activities"]  # an open day is asked again
+
+
+# ------------------------------------------------------------------------ video matching --
+def test_a_recording_that_began_five_seconds_earlier_beats_one_that_did_not(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    media = [footage("73", "tight", 996, 1200), footage("73", "roomy", 990, 1106)]  # 'tight' began 4 s before
+    fz, item = one(tmp_path, a, media)
+    assert item["video_url"] == vurl("73", "roomy")
+    assert (item["clip_from"], item["clip_to"]) == (5, 115)  # start-5 and last+5, seconds into the recording
+
+
+def test_the_margin_edge_is_inclusive(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "tight", 996, 1200), footage("73", "edge", 995, 1105)])
+    assert item["video_url"] == vurl("73", "edge")
+
+
+def test_a_recording_without_the_margin_is_still_taken(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "tight", 996, 1200)])
+    assert item["video_url"] == vurl("73", "tight")
+    assert (item["clip_from"], item["clip_to"]) == (0, 109)  # the start is clamped to the recording's first second
+    assert item["truncated"] is False and fz["counts"]["no_video"] == 0
+
+
+def parts_of(item):
+    return [(p["video_url"], p["clip_from"], p["clip_to"]) for p in item["parts"]]
+
+
+def test_an_activity_crossing_into_the_next_recording_continues_into_it(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "one", 0, 1050), footage("73", "two", 1050, 2000)])
+    assert parts_of(item) == [(vurl("73", "one"), 995, 1050), (vurl("73", "two"), 0, 55)]  # on to last+5 = 1105
+    assert item["truncated"] is False and fz["counts"]["truncated"] == 0 and fz["counts"]["no_video"] == 0
+    assert (item["video_url"], item["clip_from"], item["clip_to"]) == (vurl("73", "one"), 995, 1050)  # the first part as before
+
+
+def test_an_activity_running_over_three_recordings_has_three_parts(tmp_path):
+    a = activity(1, start=1000, last=3000)
+    media = [footage("73", "r1", 900, 1500), footage("73", "r2", 1503, 2200), footage("73", "r3", 2203, 4000)]
+    fz, item = one(tmp_path, a, media)
+    assert parts_of(item) == [(vurl("73", "r1"), 95, 600), (vurl("73", "r2"), 0, 697), (vurl("73", "r3"), 0, 802)]
+    assert item["truncated"] is False
+
+
+def test_the_next_part_is_not_taken_when_it_starts_more_than_five_seconds_after_the_end(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path / "gap", a, [footage("73", "one", 0, 1050), footage("73", "two", 1056, 2000)])
+    assert parts_of(item) == [(vurl("73", "one"), 995, 1050)] and item["truncated"] is True
+    assert fz["counts"]["truncated"] == 1
+    fz, item = one(tmp_path / "edge", a, [footage("73", "one", 0, 1050), footage("73", "two", 1055, 2000)])  # exactly 5 s
+    assert len(item["parts"]) == 2 and item["truncated"] is False
+    fz, item = one(tmp_path / "overlap", a, [footage("73", "one", 0, 1050), footage("73", "two", 1040, 2000)])
+    assert parts_of(item)[1] == (vurl("73", "two"), 10, 65) and item["truncated"] is False  # skips what part 0 showed
+
+
+def test_a_missing_part_in_the_middle_truncates(tmp_path):
+    a = activity(1, start=1000, last=3000)
+    fz, item = one(tmp_path, a, [footage("73", "r1", 900, 1500), footage("73", "r3", 2203, 4000)])
+    assert len(item["parts"]) == 1 and item["truncated"] is True
+
+
+def test_the_margin_alone_reaches_into_the_next_recording_when_there_is_one(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path / "next", a, [footage("73", "one", 0, 1101), footage("73", "two", 1101, 2000)])
+    assert len(item["parts"]) == 2 and item["truncated"] is False  # last+5 = 1105 is in the next one
+    fz, item = one(tmp_path / "alone", a, [footage("73", "one", 0, 1101)])
+    assert len(item["parts"]) == 1 and item["truncated"] is False  # nothing follows: only the margin is cut
+
+
+def test_each_part_has_the_boxes_of_its_own_recording(tmp_path):
+    a = activity(1, start=1000, last=3000, tracks=((12, 1001.0),))
+    media = [footage("73", "r1", 900, 1500), tracks_row("73", "r1"), footage("73", "r2", 1503, 2200), tracks_row("73", "r2"),
+             footage("73", "r3", 2203, 4000)]
+    files = {turl("73", "r1"): tracks_file([frame(1100.0), frame(1500.0)], frame_w=1920, start=900.0),
+             turl("73", "r2"): tracks_file([frame(1600.0)], frame_w=1280, frame_h=720, start=1503.0)}
+    fz, item = one(tmp_path, a, media, files)
+    p = item["parts"]
+    assert [b[0] for b in p[0]["boxes"]] == [200.0, 600.0] and p[0]["frame_w"] == 1920 and p[0]["no_box"] is False
+    assert [b[0] for b in p[1]["boxes"]] == [97.0] and p[1]["frame_w"] == 1280
+    assert p[2]["boxes"] == [] and p[2]["no_box"] is True and p[2]["frame_w"] is None  # that recording has no tracks file
+
+
+def test_only_an_activity_that_itself_runs_past_the_recording_is_truncated(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "S", 900, 1101)])  # the activity fits; only its 5 s margin is cut
+    assert item["truncated"] is False and item["clip_to"] == 201 and fz["counts"]["truncated"] == 0
+    fz, item = one(tmp_path / "edge", a, [footage("73", "S", 900, 1100)])  # ends exactly at its last second
+    assert item["truncated"] is False
+    fz, item = one(tmp_path / "past", a, [footage("73", "S", 900, 1099)])
+    assert item["truncated"] is True and fz["counts"]["truncated"] == 1
+
+
+def test_a_recording_that_does_not_hold_the_start_is_no_video(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    for name, media in (("late", [footage("73", "x", 1010, 2000)]),          # starts after the activity does
+                        ("ended", [footage("73", "x", 0, 1000)])):           # ends exactly when it starts
+        fz, item = one(tmp_path / name, a, media)
+        assert item is None and fz["counts"]["no_video"] == 1, name
+
+
+def test_the_recording_holding_the_start_with_the_longest_reach_is_taken(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "short", 900, 1050), footage("73", "long", 950, 1300)])
+    assert item["video_url"] == vurl("73", "long") and item["truncated"] is False
+
+
+def test_truncation_is_kept_on_the_item_and_never_served(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    media = [footage("73", "S", 900, 1099), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1098.0), frame(1100.0)], start=900.0)}
+    fz, item = one(tmp_path, a, media, files)
+    assert [b[0] for b in item["boxes"]] == [198.0]  # 1100 is past the recording's end (1099)
+    assert "truncated" not in json.dumps(act.page_data("5_" + DAY + "_73", fz)) and item["truncated"] is True
+
+
+def test_the_camera_must_match_or_be_unknown(tmp_path):
+    a = activity(1, start=1000, last=1100)  # camera "wide"
+    fz, item = one(tmp_path / "other", a, [footage("73", "S", 0, 100000, camera="wide_door")])
+    assert item is None and fz["counts"]["no_video"] == 1  # the other camera's picture is never used
+    fz, item = one(tmp_path / "same", a, [footage("73", "S", 0, 100000, camera="wide")])
+    assert item["video_url"] == vurl("73", "S") and fz["counts"]["camera_unknown"] == 0
+    fz, item = one(tmp_path / "unknown", a, [footage("73", "S", 0, 100000, camera=None)])
+    assert item["video_url"] == vurl("73", "S") and fz["counts"]["camera_unknown"] == 1
+
+
+def test_a_known_camera_comes_before_the_margin_before_the_reach(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    # the unknown-camera recording has the margin and the reach; the known one has neither: known wins
+    fz, item = one(tmp_path / "cam", a, [footage("73", "U", 0, 100000, camera=None), footage("73", "K", 999, 1200)])
+    assert item["video_url"] == vurl("73", "K")
+    # same camera knowledge: the margin wins over the reach
+    fz, item = one(tmp_path / "margin", a, [footage("73", "long", 999, 5000), footage("73", "roomy", 990, 1200)])
+    assert item["video_url"] == vurl("73", "roomy")
+    # same camera knowledge and margin: the reach
+    fz, item = one(tmp_path / "reach", a, [footage("73", "a", 900, 1200), footage("73", "b", 900, 1300)])
+    assert item["video_url"] == vurl("73", "b")
+    # then the link
+    fz, item = one(tmp_path / "url", a, [footage("73", "b", 900, 1300), footage("73", "a", 900, 1300)])
+    assert item["video_url"] == vurl("73", "a")
+
+
+def test_another_boards_recording_is_never_used(tmp_path):
+    a = activity(1, did="73", start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("74", "other", 0, 100000)])
+    assert item is None and fz["counts"]["no_video"] == 1
+
+
+def test_a_recording_that_cannot_be_played_through_the_video_route_is_not_used(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    bad = footage("73", "x", 0, 100000) | {"url": "https://evil.example/evidence/73/x.mp4"}
+    fz, item = one(tmp_path, a, [bad])
+    assert item is None and fz["counts"]["no_video"] == 1
+
+
+# ----------------------------------------------------------------------------------- boxes --
+def box_night(tmp_path, frames, *, a=None):
+    a = a or activity(1, start=1000, last=1100, tracks=((12, 1001.0),))
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    return one(tmp_path, a, media, {turl("73", "S"): tracks_file(frames, start=900.0)})
+
+
+def test_boxes_come_from_the_window_start_minus_5_to_last_plus_5(tmp_path):
+    fz, item = box_night(tmp_path, [frame(994.9), frame(995.0), frame(1050.0), frame(1105.0), frame(1105.1)])
+    assert [b[0] for b in item["boxes"]] == [95.0, 150.0, 205.0]  # video_t = ts - the recording's start (900)
+    assert item["boxes"][0] == [95.0, 100, 200, 300, 600]
+    assert (item["frame_w"], item["frame_h"], item["no_box"]) == (1920, 1080, False)
+
+
+def test_only_the_activitys_own_track_ids_are_boxed(tmp_path):
+    both = {"ts": 1020.0, "people": [{"track_id": 99, "box": [9, 9, 9, 9]}, {"track_id": 12, "box": [1, 2, 3, 4]}]}
+    fz, item = box_night(tmp_path, [frame(1010.0, ids=(99,)), both, frame(1030.0, ids=(7, 8))])
+    assert item["boxes"] == [[120.0, 1, 2, 3, 4]]
+
+
+def test_of_two_of_the_activitys_tracks_in_a_frame_the_one_seen_latest_before_it_is_boxed(tmp_path):
+    two = lambda ts: {"ts": ts, "people": [{"track_id": 13, "box": [900, 900, 950, 950]},  # noqa: E731
+                                           {"track_id": 12, "box": [1, 2, 3, 4]}]}
+    a = activity(1, start=1000, last=1100, tracks=((12, 1001.0), (13, 1060.0)))
+    fz, item = box_night(tmp_path, [two(1020.0), two(1070.0)], a=a)
+    # listed 13 first, but at 1020 only track 12 had been seen; at 1070 track 13 is the latest seen
+    assert [b[1:] for b in item["boxes"]] == [[1, 2, 3, 4], [900, 900, 950, 950]]
+
+
+def test_when_none_of_the_tracks_had_been_seen_yet_the_earliest_is_boxed(tmp_path):
+    two = {"ts": 1010.0, "people": [{"track_id": 13, "box": [900, 900, 950, 950]}, {"track_id": 12, "box": [1, 2, 3, 4]}]}
+    a = activity(1, start=1000, last=1100, tracks=((13, 1060.0), (12, 1050.0)))
+    fz, item = box_night(tmp_path, [two], a=a)
+    assert [b[1:] for b in item["boxes"]] == [[1, 2, 3, 4]]
+
+
+def test_at_most_five_boxes_per_second(tmp_path):
+    fz, item = box_night(tmp_path, [frame(1000.0 + k / 10) for k in range(100)])  # 10 a second for 10 s
+    per_second = Counter(int(b[0]) for b in item["boxes"])
+    assert max(per_second.values()) <= 5 and len(item["boxes"]) >= 40
+
+
+def test_boxes_are_thinned_by_video_time_when_the_tracker_got_frames_in_bursts():
+    frames = [frame(1000 + burst * 2.0 + k * 0.02, t=burst * 2.0 + k * 0.2) for burst in range(10) for k in range(10)]
+    boxes = act._boxes(act._read_tracks(tracks_file(frames)), 1000.0, {12: 999.0}, 990, 1020)
+    ts = [b[0] for b in boxes]
+    assert len(boxes) == 100 and max(b - a for a, b in zip(ts, ts[1:])) < 0.25  # 5 a second all the way, no 2 s holes
+    assert max(Counter(int(t) for t in ts).values()) <= 5
+
+
+def test_the_exact_video_time_is_used_when_the_board_gave_one(tmp_path):
+    fz, item = box_night(tmp_path, [frame(1010.0, t=111.5), frame(1020.0)])
+    assert [b[0] for b in item["boxes"]] == [111.5, 120.0]  # exact `t` first, ts - start only when there is none
+
+
+def test_a_tracks_file_is_downloaded_once_per_session(tmp_path):
+    acts = [activity(1, start=1000, last=1100), activity(2, start=2000, last=2100, tracks=((13, 2001.0),))]
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    files = Files({turl("73", "S"): tracks_file([frame(1010.0), frame(2010.0, ids=(13,))], start=900.0)})
+    build(tmp_path, acts, media, files)
+    assert files.asked.count(turl("73", "S")) == 1
+    assert sorted(len(it["boxes"]) for it in unit_of(tmp_path)["items"]) == [1, 1]
+
+
+def test_a_missing_or_empty_tracks_file_keeps_the_item_without_a_box(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    fz, item = one(tmp_path, a, [footage("73", "S", 900, 5000)])  # no tracks row at all
+    assert (item["boxes"], item["no_box"]) == ([], True)
+    fz, item = one(tmp_path / "dead", a, [footage("73", "S", 900, 5000), tracks_row("73", "S")])  # the link is dead
+    assert (item["boxes"], item["no_box"]) == ([], True)
+    fz, item = box_night(tmp_path / "empty", [frame(1010.0, ids=(99,))])  # no frame has this activity's tracks
+    assert (item["boxes"], item["no_box"]) == ([], True)
+
+
+def test_a_tracks_link_off_the_picture_site_is_never_fetched(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    evil = "https://evil.example/evidence/73/S.tracks.jsonl.gz"
+    files = Files({evil: tracks_file([frame(1010.0)])})
+    fz, item = one(tmp_path, a, [footage("73", "S", 900, 5000), tracks_row("73", "S", evil)], files)
+    assert files.asked == [] and item["no_box"] is True
+
+
+def test_tracks_of_another_session_are_not_used(tmp_path):
+    a = activity(1, start=1000, last=1100)
+    files = Files({turl("73", "OTHER"): tracks_file([frame(1010.0)])})
+    fz, item = one(tmp_path, a, [footage("73", "S", 900, 5000), tracks_row("73", "OTHER")], files)
+    assert item["no_box"] is True and files.asked == []
+
+
+# ----------------------------------------------------------------------------------- answers --
+def test_expected_answers():
+    assert [act.expected_answer(k) for k in ("holding", "changing", "feeding", "bathing", "supporting_in_water", "dressing",
+                                             "drying", "soothing", "nearby", "burping", "chores", "")] == [
+        "holding", "changing", "feeding", "bath", "bath", "dressing_drying", "dressing_drying", "soothing", "nearby",
+        "feeding", None, None]
+
+
+def test_the_reviewers_options_and_their_order():
+    assert [k for k, _ in act.KIND_OPTIONS] == ["holding", "changing", "feeding", "bath", "dressing_drying", "soothing",
+                                                "nearby", "not_with_baby", "wrong_person", "cant_tell"]
+    assert all(label and not any(c in label for c in "她他") for _, label in act.KIND_OPTIONS)
+
+
+def test_the_box_did_not_stay_on_one_person_option_says_what_it_means():
+    labels = dict(act.KIND_OPTIONS)
+    assert labels["wrong_person"] == "红框没有一直框住同一个人（空框、跟丢、跳到别人身上）"
+
+
+# -------------------------------------------------------------------------------------- tally --
+def _it(i, did, kind, expected="auto"):
+    return {"i": i, "did": did, "kind": kind, "expected": act.expected_answer(kind) if expected == "auto" else expected}
+
+
+def _unit(did, items, pulled_by_kind):
+    return {"did": did, "day": DAY, "facility_id": "5", "items": items, "counts": {"pulled_by_kind": pulled_by_kind}}
+
+
+def test_cant_tell_and_wrong_person_are_not_scored_but_not_with_baby_is_a_miss():
+    items = [_it(0, "73", "holding"), _it(1, "73", "holding"), _it(2, "73", "holding"), _it(3, "73", "holding"),
+             _it(4, "73", "holding"), _it(5, "73", "chores"), _it(6, "73", "holding")]
+    marks = {"answers": {"0": "holding", "1": "feeding", "2": "cant_tell", "3": "wrong_person", "4": "not_with_baby",
+                         "5": "holding"}}
+    t = act.tally(_unit("73", items, {"holding": 10}), marks)
+    assert t["per_kind"]["holding"]["agree"] == 1 and t["per_kind"]["holding"]["scored"] == 3
+    assert (t["cant_tell"], t["wrong_person"], t["not_with_baby"], t["unscored"], t["unanswered"]) == (1, 1, 1, 1, 1)
+
+
+def test_the_lower_bound_is_the_clopper_pearson_one_not_the_share():
+    items = [_it(i, "73", "holding") for i in range(20)]
+    t = act.tally(_unit("73", items, {"holding": 20}), {"answers": {str(i): "holding" for i in range(20)}})
+    assert t["per_kind"]["holding"]["lower"] == cp_lower(20, 20) and t["per_kind"]["holding"]["lower"] < 0.9
+
+
+def test_a_units_overall_share_weighs_each_kind_by_its_volume_and_has_no_bound():
+    items = [_it(i, "73", "holding") for i in range(10)] + [_it(10 + i, "73", "burping") for i in range(10)]
+    answers = {str(i): ("holding" if i < 5 else "feeding") for i in range(10)} | {str(10 + i): "feeding" for i in range(10)}
+    t = act.tally(_unit("73", items, {"holding": 90, "feeding": 6, "burping": 4}), {"answers": answers})
+    assert t["per_kind"]["holding"]["agree"] == 5 and t["per_kind"]["feeding"]["agree"] == 10
+    assert t["per_kind"]["holding"]["volume"] == 90 and t["per_kind"]["feeding"]["volume"] == 10  # burping counts as feeding
+    assert t["overall"]["rate"] == pytest.approx(0.9 * 0.5 + 0.1 * 1.0)  # not the plain 15 / 20
+    assert "weighted by volume, no bound" in t["overall"]["text"] and "lower" not in t["overall"]
+
+
+def test_the_volume_with_no_scored_answer_is_reported():
+    items = [_it(0, "73", "holding"), _it(1, "73", "feeding")]
+    t = act.tally(_unit("73", items, {"holding": 50, "feeding": 50, "chores": 100}), {"answers": {"0": "holding"}})
+    assert t["overall"]["rate"] == 1.0 and t["per_kind"]["feeding"]["scored"] == 0 and t["per_kind"]["feeding"]["lower"] is None
+    assert (t["overall"]["covered"], t["overall"]["total"]) == (50, 200)
+    assert "50 of 200" in t["overall"]["text"]
+
+
+def _pool(*units):
+    return act.pooled([(fz, {"answers": ans}) for fz, ans in units])
+
+
+def _answered(did, kind, scored, right, volume):
+    items = [_it(i, did, kind) for i in range(scored)]
+    exp = act.expected_answer(kind)
+    return _unit(did, items, {kind: volume}), {str(i): (exp if i < right else "soothing") for i in range(scored)}
+
+
+def test_pooled_per_kind_is_weighted_by_each_boards_volume_not_by_how_many_were_drawn():
+    p = _pool(_answered("73", "holding", 20, 20, 300), _answered("74", "holding", 10, 0, 10))
+    assert p["per_kind"]["holding"]["rate"] == pytest.approx(300 / 310)  # about 96.8 %, not the plain 20 / 30 = 66.7 %
+    assert p["overall"]["rate"] == pytest.approx(300 / 310)
+    cells = {(c["did"], c["kind"]): c for c in p["cells"]}
+    assert (cells[("73", "holding")]["agree"], cells[("73", "holding")]["scored"]) == (20, 20)
+    assert cells[("73", "holding")]["rate"] == 1.0 and cells[("74", "holding")]["rate"] == 0.0
+    assert "no bound" in p["overall"]["text"]
+
+
+def test_a_pooled_number_never_has_a_bound():
+    p = _pool(_answered("73", "holding", 20, 20, 300), _answered("74", "feeding", 10, 5, 10))
+    assert all("lower" not in c for c in p["cells"]) and all("lower" not in r for r in p["per_kind"].values())
+    assert "lower" not in p["overall"]
+
+
+def test_days_are_weighted_by_each_days_pulled_volume_not_by_how_many_were_drawn():
+    p = _pool(_answered("73", "holding", 3, 3, 3), _answered("73", "holding", 3, 0, 300))  # day 1: 3/3 of 3; day 2: 0/3 of 300
+    cell = p["cells"][0]
+    assert (cell["agree"], cell["scored"]) == (3, 6) and cell["rate"] == pytest.approx(3 / 303)  # about 1 %, not 50 %
+    assert p["per_kind"]["holding"]["rate"] == pytest.approx(3 / 303) and p["overall"]["rate"] == pytest.approx(3 / 303)
+
+
+def test_a_day_with_nothing_scored_does_not_count_for_its_cell():
+    silent = (_unit("73", [_it(0, "73", "holding")], {"holding": 500}), {})
+    p = _pool(_answered("73", "holding", 10, 5, 100), silent)
+    assert p["cells"][0]["rate"] == 0.5 and p["cells"][0]["volume"] == 100 and p["excluded"]["volume"] == 500
+
+
+def test_a_kind_on_one_board_only_is_that_boards_rate():
+    p = _pool(_answered("73", "holding", 10, 5, 100), _answered("74", "feeding", 10, 10, 50))
+    assert p["per_kind"]["feeding"]["rate"] == 1.0 and p["per_kind"]["feeding"]["boards"] == 1
+    assert p["per_kind"]["holding"]["rate"] == 0.5
+    assert p["overall"]["rate"] == pytest.approx((100 * 0.5 + 50 * 1.0) / 150)
+
+
+def test_a_cell_with_nothing_scored_is_left_out_and_reported():
+    answered = _answered("73", "holding", 10, 5, 100)
+    silent = (_unit("75", [_it(0, "75", "holding")], {"holding": 100}), {})  # drawn, never answered
+    p = _pool(answered, silent)
+    assert p["overall"]["rate"] == 0.5 and p["per_kind"]["holding"]["rate"] == 0.5 and p["per_kind"]["holding"]["boards"] == 1
+    assert p["excluded"] == {"cells": 1, "volume": 100, "of": 200}
+    assert "100 of 200" in p["overall"]["text"]
+
+
+def test_pooled_cells_add_up_over_days():
+    day2 = _answered("73", "holding", 10, 10, 300)
+    day1 = _answered("73", "holding", 10, 0, 100)
+    p = _pool(day1, day2)
+    cell = next(c for c in p["cells"] if c["did"] == "73")
+    assert (cell["agree"], cell["scored"], cell["volume"]) == (10, 20, 400) and cell["rate"] == pytest.approx(0.75)
+
+
+# ------------------------------------------------------------------------------------ server --
+class Resp:
+    def __init__(self, status, headers, data):
+        self.status, self.headers, self._d, self.sizes = status, headers, data, []
+
+    def read(self, n=None):
+        self.sizes.append(n)
+        assert n is not None and n > 0, "the whole body must never be read at once"
+        chunk, self._d = self._d[:n], self._d[n:]
+        return chunk
+
+    def close(self):
+        pass
+
+
+class Upstream:
+    BODY = bytes(range(256)) * 2048  # 512 KiB
+
+    def __init__(self):
+        self.calls, self.resps = [], []
+
+    def __call__(self, url, range_header):
+        self.calls.append((url, range_header))
+        total = len(self.BODY)
+        if range_header:
+            lo, hi = range_header.split("=")[1].split("-")
+            lo, hi = int(lo), int(hi) if hi else total - 1
+            data = self.BODY[lo:hi + 1]
+            r = Resp(206, {"Content-Range": f"bytes {lo}-{hi}/{total}", "Content-Length": str(len(data))}, data)
+        else:
+            r = Resp(200, {"Content-Length": str(total)}, self.BODY)
+        self.resps.append(r)
+        return r
+
+
+def _req(url, data=None, headers=None, method=None):
+    r = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=5) as resp:
+            return resp.status, resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), dict(e.headers)
+
+
+REVIEW = {"Content-Type": "application/json", "X-Review": "1"}
+
+
+def _answer(base, i=None, answer=None, unit=UNIT, **more):
+    body = {k: v for k, v in (("i", i), ("answer", answer)) if v is not None} | more
+    return _req(f"{base}/act/{unit}/marks", json.dumps(body).encode(), REVIEW, "POST")
+
+
+SECRET_KINDS = ("supporting_in_water", "burping", "chores")
+
+
+def _serve(tmp_path, acts, media, files):
+    build(tmp_path, acts, media, files)
+    upstream = Upstream()
+    root = tmp_path / "verify"
+    store = Store(root, fetch=lambda u: b"JPEG", open_video=upstream)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, (f"http://127.0.0.1:{httpd.server_address[1]}", root, upstream, unit_of(tmp_path))
+
+
+@pytest.fixture
+def served(tmp_path):
+    acts = [activity(1, kind="supporting_in_water", start=1000, last=1100, tracks=((12, 1001.0),)),
+            activity(2, kind="burping", start=2000, last=2100, tracks=((13, 2001.0),)),
+            activity(3, kind="holding", start=3000, last=3100, tracks=((14, 3001.0),),
+                     away={"chores": 2}, actions={"chores": 1, "holding": 1})]
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1010.0), frame(2010.0, ids=(13,)), frame(3010.0, ids=(14,))], start=900.0)}
+    httpd, args = _serve(tmp_path, acts, media, files)
+    yield args
+    httpd.shutdown()
+
+
+@pytest.fixture
+def served_parts(tmp_path):
+    """One activity over three recordings, and one with a single part."""
+    acts = [activity(1, kind="holding", start=1000, last=3000), activity(2, kind="nearby", start=3500, last=3600)]
+    media = [footage("73", "r1", 900, 1500), tracks_row("73", "r1"), footage("73", "r2", 1503, 2200),
+             footage("73", "r3", 2203, 4000), tracks_row("73", "r3")]
+    files = {turl("73", "r1"): tracks_file([frame(1100.0)], start=900.0), turl("73", "r3"): tracks_file([frame(2500.0), frame(3550.0)], start=2203.0)}
+    httpd, args = _serve(tmp_path, acts, media, files)
+    yield args
+    httpd.shutdown()
+
+
+def _data(page):
+    return json.loads(page.split("const D = ", 1)[1].split(";\n", 1)[0])
+
+
+def test_an_open_unit_serves_nothing_the_system_said(served):
+    base, root, _, fz = served
+    secrets = [*SECRET_KINDS, "actor", "person-", "secret", "m|p", "settled", '"kind"', '"expected"', '"activity"',
+               '"actions"', '"away"', '"tracks"', '"prov"', "activity_id", "room_id", "windows", "truncated", "\"camera\"",
+               IMAGE_PREFIX, "upvbbv", "evidence/", ".mp4"]  # and no link to the picture site: clips come through the unit's own route
+    secrets += [it["activity"]["person_id"] for it in fz["items"]] + [it["activity"]["actor_key"] for it in fz["items"]]
+    seen = []
+    for method, path, body in (("GET", "/act", None), ("GET", f"/act/{UNIT}", None), ("GET", f"/act/{UNIT}/marks", None),
+                               ("POST", f"/act/{UNIT}/marks", json.dumps({"i": 0, "answer": "holding"}).encode()),
+                               ("GET", f"/act/{UNIT}/marks", None), ("GET", "/act", None),
+                               ("GET", f"/act/{UNIT}/results", None)):
+        code, data, headers = _req(base + path, body, REVIEW if body else None, method)
+        seen.append((path, data.decode("utf-8", "replace") + json.dumps(headers)))
+    for path, text in seen:
+        for secret in secrets:
+            if secret == "truncated" and path == "/act":
+                continue  # the list's coverage table counts cut clips per unit; no clip is marked
+            assert secret not in text, (path, secret)
+    data = _data(next(t for p, t in seen if p == f"/act/{UNIT}"))
+    assert set(data) == {"night", "day", "n", "done", "options", "items"} and data["n"] == 3 and data["done"] is False
+    for it in data["items"]:
+        assert set(it) == {"i", "parts"} and len(it["parts"]) == 1
+        for j, part in enumerate(it["parts"]):
+            assert set(part) == {"video", "clip_from", "clip_to", "boxes", "frame_w", "frame_h", "no_box"}
+            assert part["video"] == f"/act/{UNIT}/video/{it['i']}/{j}"
+
+
+def test_what_a_multi_part_clip_serves(served_parts):
+    base, root, _, fz = served_parts
+    page = _req(f"{base}/act/{UNIT}")[1].decode()
+    data = _data(page)
+    by_i = {it["i"]: it for it in data["items"]}
+    long = next(it for it in fz["items"] if len(it["parts"]) == 3)
+    served = by_i[long["i"]]
+    assert [p["video"] for p in served["parts"]] == [f"/act/{UNIT}/video/{long['i']}/{j}" for j in range(3)]
+    assert [(p["clip_from"], p["clip_to"]) for p in served["parts"]] == [(95, 600), (0, 697), (0, 802)]
+    assert [len(p["boxes"]) for p in served["parts"]] == [1, 0, 1] and [p["no_box"] for p in served["parts"]] == [False, True, False]
+    for text in (page, json.dumps(data)):
+        for leak in ("truncated", IMAGE_PREFIX, "evidence/", ".mp4", "video_url"):
+            assert leak not in text, leak
+    short = next(it for it in fz["items"] if len(it["parts"]) == 1)
+    assert len(by_i[short["i"]]["parts"]) == 1
+
+
+def test_the_page_offers_every_option_and_each_clip(served):
+    base, root, _, fz = served
+    page = _req(f"{base}/act/{UNIT}")[1].decode()
+    data = _data(page)
+    assert [o[0] for o in data["options"]] == [k for k, _ in act.KIND_OPTIONS]
+    assert [it["i"] for it in data["items"]] == [0, 1, 2]
+    assert [it["parts"][0]["video"] for it in data["items"]] == [f"/act/{UNIT}/video/{i}/0" for i in (0, 1, 2)]
+    assert "<script src" not in page and "http://" not in page.replace("http://www.w3.org", "")  # nothing external
+
+
+def test_the_page_says_what_to_answer_when_someone_else_does_the_care(served):
+    base, *_ = served
+    page = _req(f"{base}/act/{UNIT}")[1].decode()
+    assert ("If the box stays on one person, answer by what THAT person is doing, even if someone else is doing the care"
+            in page)
+
+
+def test_the_list_shows_open_and_done_units_per_board(served):
+    base, *_ = served
+    page = _req(f"{base}/act")[1].decode()
+    assert UNIT in page and "0 of 3" in page and "shown when done" in page and ">73<" in page
+    _answer(base, 0, "holding")
+    assert "1 of 3" in _req(f"{base}/act")[1].decode()
+
+
+def test_an_answer_is_saved_atomically_and_a_later_one_replaces_it(served):
+    base, root, _, _ = served
+    unit = root / "act" / UNIT
+    assert _answer(base, 1, "feeding", reviewer="me")[0] == 200
+    assert _answer(base, 1, "bath", reviewer="me")[0] == 200
+    assert _answer(base, 0, "cant_tell")[0] == 200
+    saved = json.loads((unit / "act_marks.json").read_text())
+    assert saved["answers"] == {"1": "bath", "0": "cant_tell"} and saved["reviewer"] == "me" and not saved.get("done")
+    log = [json.loads(x) for x in (unit / "act_marks.log").read_text().splitlines()]
+    assert [(r["i"], r["answer"]) for r in log] == [(1, "feeding"), (1, "bath"), (0, "cant_tell")]  # the log keeps both
+    assert log[1]["replaced"] == "feeding" and log[0]["replaced"] is None
+    assert not list(unit.glob("*.tmp"))
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"1": "bath", "0": "cant_tell"}
+
+
+def test_only_valid_answers_from_the_page_itself_are_saved(served):
+    base, root, _, _ = served
+    ok = json.dumps({"i": 0, "answer": "holding"}).encode()
+    assert _req(f"{base}/act/{UNIT}/marks", ok, {"Content-Type": "application/json"}, "POST")[0] == 403  # no X-Review
+    assert _req(f"{base}/act/{UNIT}/marks", ok, REVIEW | {"Host": "evil.example"}, "POST")[0] == 403
+    assert _answer(base, 0, "bathing")[0] == 400  # the system's word, not one of the choices
+    assert _answer(base, 3, "holding")[0] == 400 and _answer(base, -1, "holding")[0] == 400
+    assert _answer(base, "0", "holding")[0] == 400 and _answer(base, True, "holding")[0] == 400
+    assert _req(f"{base}/act/{UNIT}/marks", b"[]", REVIEW, "POST")[0] == 400
+    assert _req(f"{base}/act/9_2026-01-01_73/marks", ok, REVIEW, "POST")[0] == 404
+    assert not (root / "act" / UNIT / "act_marks.json").exists()
+
+
+def test_results_show_only_after_the_unit_is_marked_done(served):
+    base, root, _, fz = served
+    for it in fz["items"]:
+        _answer(base, it["i"], it["expected"] if it["i"] < 2 else "feeding")
+    assert _req(f"{base}/act/{UNIT}/results")[0] == 403
+    assert "shown when done" in _req(f"{base}/act")[1].decode()
+    assert _answer(base, done=True)[0] == 200
+    code, body, _ = _req(f"{base}/act/{UNIT}/results")
+    text = body.decode()
+    assert code == 200 and "weighted by volume, no bound" in text and "agree" in text
+    assert "uniform random subset" in text  # why the bound within one group of one board-day holds
+    assert "up to 3" in text  # how the draw takes the groups
+    assert "shown when done" not in _req(f"{base}/act")[1].decode()
+    assert json.loads((root / "act" / UNIT / "act_marks.json").read_text())["done"] is True
+
+
+def test_nothing_can_be_answered_once_the_unit_is_done(served):
+    base, root, _, fz = served
+    unit = root / "act" / UNIT
+    for it in fz["items"]:
+        _answer(base, it["i"], "soothing")  # every answer disagrees
+    assert _answer(base, done=True)[0] == 200
+    marks = (unit / "act_marks.json").read_bytes()
+    log = (unit / "act_marks.log").read_bytes()
+    t0 = act.tally(fz, json.loads(marks))
+    code, body, _ = _answer(base, 0, fz["items"][0]["expected"])  # now that the results are known
+    assert code == 400 and "this unit is done" in json.loads(body)["error"]
+    assert (unit / "act_marks.json").read_bytes() == marks and (unit / "act_marks.log").read_bytes() == log
+    assert act.tally(fz, json.loads((unit / "act_marks.json").read_text())) == t0
+    assert _answer(base, done=True)[0] == 200  # done again is harmless
+    assert _answer(base, 1, "holding", done=True)[0] == 400  # but an answer riding along is refused
+    assert _data(_req(f"{base}/act/{UNIT}")[1].decode())["done"] is True  # and the page stops offering buttons
+
+
+def test_pages_refuse_a_foreign_host_name(served):
+    base, *_ = served
+    for path in ("/act", f"/act/{UNIT}", f"/act/{UNIT}/marks", f"/act/{UNIT}/results", f"/act/{UNIT}/video/0/0"):
+        assert _req(base + path, headers={"Host": "evil.example"})[0] == 403, path
+
+
+def test_the_existing_check_page_is_untouched_by_the_activity_unit(served):
+    base, *_ = served
+    code, body, _ = _req(base + "/")
+    assert code == 200 and UNIT not in body.decode()  # an activity unit is not a name-check night
+    assert _req(f"{base}/n/{UNIT}")[0] == 404
+
+
+def test_the_list_pools_the_finished_units_by_volume(tmp_path):
+    root = tmp_path / "verify"
+    for did, scored, right, vol in (("73", 20, 20, 300), ("74", 10, 0, 10)):
+        fz, ans = _answered(did, "holding", scored, right, vol)
+        fz["counts"]["pulled"] = vol
+        d = root / "act" / f"5_{DAY}_{did}"
+        d.mkdir(parents=True)
+        (d / "frozen.json").write_text(json.dumps(fz))
+        (d / "act_marks.json").write_text(json.dumps({"answers": ans, "done": True, "reviewer": ""}))
+    page = act.index_html(act.ActStore(root))
+    assert "96.8%" in page and "66.7%" not in page and "weighted by volume, no bound" in page and "pooled over days" in page
+    assert "at least" not in page and "97.5" not in page  # no bound on a pooled number
+    assert "on a unit's own page" in html.unescape(page)
+
+
+# --------------------------------------------------------------------------------- the clip route --
+def _video(base, i, query="", j=0, **headers):
+    return _req(f"{base}/act/{UNIT}/video/{i}/{j}{query}", headers=headers)
+
+
+def test_a_clip_is_played_from_its_drawn_item_and_nothing_else(served):
+    base, _, upstream, fz = served
+    code, body, _ = _video(base, 1)
+    assert code == 200 and body == Upstream.BODY
+    assert upstream.calls == [(fz["items"][1]["parts"][0]["video_url"], None)]  # item 1's own link
+    # a link in the request changes nothing: the route plays the item's clip, never the caller's
+    _video(base, 2, "?u=" + urllib.parse.quote(vurl("73", "elsewhere"), safe=""))
+    assert upstream.calls[-1] == (fz["items"][2]["parts"][0]["video_url"], None)
+    assert all("elsewhere" not in u for u, _ in upstream.calls)
+
+
+def test_every_part_of_a_clip_plays_its_own_recording(served_parts):
+    base, _, upstream, fz = served_parts
+    long = next(it for it in fz["items"] if len(it["parts"]) == 3)
+    for j in range(3):
+        assert _video(base, long["i"], j=j)[0] == 200
+    assert [u for u, _ in upstream.calls] == [vurl("73", "r1"), vurl("73", "r2"), vurl("73", "r3")]
+    assert _video(base, long["i"], j=3)[0] == 404
+
+
+def test_the_free_form_video_route_is_gone(served):
+    base, _, upstream, fz = served
+    for url in (fz["items"][0]["parts"][0]["video_url"], "https://evil.example/evidence/73/a.mp4", ""):
+        assert _req(base + "/video?u=" + urllib.parse.quote(url, safe=""))[0] == 404, url
+    assert _req(base + "/video")[0] == 404
+    assert upstream.calls == []
+
+
+def test_a_bad_unit_or_clip_number_is_404(served):
+    base, _, upstream, _ = served
+    for path in (f"/act/{UNIT}/video/3/0", f"/act/{UNIT}/video/-1/0", f"/act/{UNIT}/video/x/0", f"/act/{UNIT}/video/",
+                 f"/act/{UNIT}/video/0", f"/act/{UNIT}/video/0/1", f"/act/{UNIT}/video/0/-1", f"/act/{UNIT}/video/0/x",
+                 f"/act/{UNIT}/video/00/0", f"/act/{UNIT}/video/0/00", f"/act/{UNIT}/video/0/0/1",
+                 "/act/9_2026-01-01_73/video/0/0", "/act/..%2F..%2Fx/video/0/0", "/act/x/video/0/0", f"/act/5_{DAY}/video/0/0"):
+        assert _req(base + path)[0] == 404, path
+    assert upstream.calls == []
+
+
+def test_a_hand_edited_link_off_the_picture_site_is_still_refused(served):
+    base, root, upstream, _ = served
+    f = root / "act" / UNIT / "frozen.json"
+    data = json.loads(f.read_text())
+    data["items"][0]["parts"][0]["video_url"] = "https://evil.example/evidence/73/a.mp4"
+    data["items"][1]["parts"][0]["video_url"] = IMAGE_PREFIX + "images/73/a.mp4"
+    os.chmod(f, 0o644)
+    f.write_text(json.dumps(data))
+    assert _video(base, 0)[0] == 403 and _video(base, 1)[0] == 403
+    assert upstream.calls == []
+    assert _video(base, 2)[0] == 200  # the control: an untouched item still plays
+
+
+def test_the_video_link_check():
+    refused = ["https://evil.example/evidence/73/a.mp4", "http://upvbbv.yuexingren.cn/evidence/73/a.mp4",
+               "https://upvbbv.yuexingren.cn.evil.example/evidence/73/a.mp4", IMAGE_PREFIX + "images/73/a.jpg",
+               IMAGE_PREFIX + "images/73/a.mp4", IMAGE_PREFIX + "evidence/73/a.txt", IMAGE_PREFIX + "evidence/73/a.mp4.txt",
+               IMAGE_PREFIX + "evidence/73/a.mp4?x=1", IMAGE_PREFIX + "evidence/../images/a.mp4",
+               IMAGE_PREFIX + "evidence/73/%2e%2e/a.mp4", "file:///etc/passwd", "", None]
+    assert not any(act.video_url_ok(u) for u in refused)
+    assert act.video_url_ok(vurl("73", "S"))
+
+
+def test_the_browsers_range_goes_to_the_upstream_and_comes_back_as_206(served):
+    base, _, upstream, fz = served
+    code, body, headers = _video(base, 0, Range="bytes=1000-1999")
+    assert code == 206 and body == Upstream.BODY[1000:2000]
+    h = {k.lower(): v for k, v in headers.items()}
+    assert h["content-range"] == f"bytes 1000-1999/{len(Upstream.BODY)}" and h["content-length"] == "1000"
+    assert h["accept-ranges"] == "bytes" and h["content-type"] == "video/mp4"
+    assert upstream.calls == [(fz["items"][0]["parts"][0]["video_url"], "bytes=1000-1999")]
+
+
+def test_a_malformed_range_is_not_passed_on(served):
+    base, _, upstream, _ = served
+    code, body, _ = _video(base, 0, Range="bytes=0-1,5-9")
+    assert code == 200 and upstream.calls[-1][1] is None
+
+
+def test_the_video_is_streamed_in_chunks(served):
+    base, _, upstream, _ = served
+    code, body, headers = _video(base, 0)
+    assert code == 200 and len(body) == len(Upstream.BODY)
+    sizes = upstream.resps[-1].sizes
+    assert len(sizes) >= 3 and max(s for s in sizes if s) <= 1 << 20  # never the whole file in one read
+    assert {k.lower(): v for k, v in headers.items()}["accept-ranges"] == "bytes"
+
+
+# ------------------------------------------------------------------------------ redirects --
+def _site(handler):
+    s = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+@pytest.fixture
+def redirecting():
+    hits = []
+
+    class Inner(BaseHTTPRequestHandler):  # stands for a service inside the box's network
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits.append((self.path, self.headers.get("Range")))
+            self.send_response(200)
+            self.send_header("Content-Length", "8")
+            self.end_headers()
+            self.wfile.write(b"internal")
+
+    inner = _site(Inner)
+    target = f"http://127.0.0.1:{inner.server_address[1]}/admin/secret"
+
+    class Cdn(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/ok":
+                self.send_response(206)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    cdn = _site(Cdn)
+    yield f"http://127.0.0.1:{cdn.server_address[1]}", hits
+    cdn.shutdown()
+    inner.shutdown()
+
+
+def test_a_redirect_is_refused_before_it_is_followed_for_tracks_files(redirecting):
+    cdn, hits = redirecting
+    with pytest.raises(OSError, match="redirect"):
+        act.default_fetch(cdn + "/evidence/73/x.tracks.jsonl.gz")
+    assert hits == []  # no request reached the second server
+    assert act.default_fetch(cdn + "/ok") == b"ok"  # the control: a plain answer is read
+
+
+def test_a_redirect_is_refused_before_it_is_followed_for_footage(redirecting):
+    cdn, hits = redirecting
+    with pytest.raises(OSError, match="redirect"):
+        act.default_open_video(cdn + "/evidence/73/x.mp4", "bytes=0-99")
+    assert hits == []
+    resp = act.default_open_video(cdn + "/ok", "bytes=0-1")  # the control
+    assert resp.status == 206 and resp.read() == b"ok"
+    resp.close()
+
+
+# --------------------------------------------------------------------- backend client, CLI --
+def _transport(pages, calls):
+    def fake(url, body, headers, timeout):
+        payload = json.loads(body)
+        calls.append((url.split("/api/", 1)[1], payload))
+        key = payload.get("cursor")
+        return 200, json.dumps({"code": 200, "message": "", "data": pages[key]}).encode()
+    return fake
+
+
+def test_the_client_pages_the_activities_and_reads_the_media_once():
+    calls = []
+    pages = {None: {"activities": [{"activity_id": "1"}, {"activity_id": "2"}], "next_cursor": "2", "time_zone": "Asia/Shanghai"},
+             "2": {"activities": [{"activity_id": "3"}], "next_cursor": None}}
+    c = BackendClient("https://backend.example/api", TOKEN, transport=_transport(pages, calls), sleep=lambda s: None)
+    assert [a["activity_id"] for a in c.pull_activities(5, DAY)] == ["1", "2", "3"]
+    assert [p for p, _ in calls] == ["worker/activities/pull"] * 2
+    assert calls[0][1]["facility_id"] == 5 and calls[0][1]["day"] == DAY and calls[1][1]["cursor"] == "2"
+    calls.clear()
+    c = BackendClient("https://backend.example/api", TOKEN,
+                      transport=_transport({None: {"media": [{"did": "73"}]}}, calls), sleep=lambda s: None)
+    assert c.pull_media(5, DAY) == [{"did": "73"}]
+    assert calls == [("worker/media/pull", {"facility_id": 5, "day": DAY})]
+
+
+def _act_build_args(tmp_path, *more):
+    tok = tmp_path / "tok"
+    tok.write_text(TOKEN + "\n")
+    return ["act-build", "--facility", "5", "--root", str(tmp_path / "v"), "--backend", "https://backend.example/api",
+            "--token-file", str(tok), *more]
+
+
+def test_act_build_runs_the_draw_for_each_day(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(act, "build", lambda client, root, fac, day, **k: seen.append((client.base, root, fac, day, k)))
+    main(_act_build_args(tmp_path, "--day", "2026-11-26..2026-11-27", "--n-per-board", "7"))
+    assert [(s[2], s[3]) for s in seen] == [(5, "2026-11-26"), (5, "2026-11-27")]
+    assert seen[0][0] == "https://backend.example/api" and seen[0][1] == tmp_path / "v" and seen[0][4]["n_per_board"] == 7
+
+
+def test_act_build_has_a_default_of_twenty_per_board(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(act, "build", lambda client, root, fac, day, **k: seen.append(k))
+    main(_act_build_args(tmp_path, "--day", DAY))
+    assert seen[0]["n_per_board"] == 20
+
+
+def test_act_build_back_goes_from_yesterday_to_that_many_days_before_it(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    seen = []
+    monkeypatch.setattr(act, "build", lambda client, root, fac, day, **k: seen.append(day))
+    main(_act_build_args(tmp_path, "--day", "auto", "--back", "7"))
+    yesterday = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+    assert seen == [(yesterday - timedelta(days=k)).isoformat() for k in range(8)]
+
+
+# ---------------------------------------------------------------------- Content-Length --
+def _post_raw(base, path, headers, body=b""):
+    host, port = base.replace("http://", "").split(":")
+    c = http.client.HTTPConnection(host, int(port), timeout=3)
+    c.putrequest("POST", path, skip_accept_encoding=True)
+    for k, v in headers.items():
+        c.putheader(k, v)
+    c.endheaders(body)
+    r = c.getresponse()
+    out = (r.status, r.read())
+    c.close()
+    return out
+
+
+def test_an_answer_needs_a_plain_content_length(served):
+    base, root, *_ = served
+    base_headers = {"Content-Type": "application/json", "X-Review": "1"}
+    path = f"/act/{UNIT}/marks"
+    for bad in (None, "-5", "abc", "", "1e3", "0x10", " "):
+        headers = dict(base_headers) | ({} if bad is None else {"Content-Length": bad})
+        code, body = _post_raw(base, path, headers)  # a server that tried to read would wait for bytes that never come
+        assert code == 400 and "Content-Length" in json.loads(body)["error"], bad
+    assert not (root / "act" / UNIT / "act_marks.json").exists()
+    ok = json.dumps({"i": 0, "answer": "holding"}).encode()
+    assert _post_raw(base, path, base_headers | {"Content-Length": str(len(ok))}, ok)[0] == 200  # the control
+
+
+# ----------------------------------------------------------------- the bound is rounded down --
+def test_a_bound_is_shown_rounded_down_to_a_tenth_of_a_percent():
+    assert [act._pct_down(x) for x in (0.8316, 0.99999, 1.0, 0.0, 0.12349, 0.5, None)] == [
+        "83.1%", "99.9%", "100.0%", "0.0%", "12.3%", "50.0%", ""]
+    cp = cp_lower(20, 20)
+    assert f"{cp:.1%}" != act._pct_down(cp) and act._pct_down(cp) == f"{math.floor(cp * 1000) / 10:.1f}%"
+
+
+def test_a_units_page_shows_the_bound_rounded_down(served):
+    base, _, _, fz = served
+    for it in fz["items"]:
+        _answer(base, it["i"], it["expected"])
+    _answer(base, done=True)
+    text = _req(f"{base}/act/{UNIT}/results")[1].decode()
+    assert act._pct_down(cp_lower(1, 1)) == "2.4%"  # one scored answer per group, all agreeing: 0.02499… is shown as 2.4 %
+    assert "2.4%" in text and " 2.5%" not in text and ">2.5%" not in text
+
+
+# ------------------------------------------------------------------------------ coverage --
+def test_the_coverage_of_a_board_day_is_shown_on_the_list_and_on_the_results(tmp_path):
+    acts = [activity(1, start=1000, last=1100, tracks=((12, 1001.0),)),            # with video and a box
+            activity(2, start=2000, last=2100, tracks=((13, 2001.0),)),            # with video, no box
+            activity(3, start=3000, last=3400, tracks=((14, 3001.0),)),            # runs past the recording: truncated
+            activity(4, start=9000, last=9100), activity(5, start=9200, last=9300)]  # no recording at their start
+    media = [footage("73", "S", 900, 3200), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1010.0)], start=900.0)}
+    build(tmp_path, acts, media, files)
+    fz = unit_of(tmp_path)
+    assert act.coverage_row(fz) == {"pulled": 5, "with_video": 3, "no_video": 2, "truncated": 1, "no_box": 2, "drawn": 3,
+                                    "drawn_by": "week_old"}
+    store = act.ActStore(tmp_path / "verify")
+    index = act.index_html(store)
+    for head in ("pulled", "with video", "no video", "truncated", "no box", "drawn", "drawn by"):
+        assert head in index
+    assert "<td>5</td><td>3</td><td>2</td><td>1</td><td>2</td><td>3</td><td>week_old</td>" in index
+    marks = {"answers": {}, "done": True, "reviewer": ""}
+    results = act.results_html(UNIT, fz, marks)
+    assert "<td>5</td><td>3</td><td>2</td><td>1</td><td>2</td><td>3</td><td>week_old</td>" in results
+
+
+# =================================================================== round 4 ==================================
+# ------------------------------------------------------------- I1: the whole chain, I2: 20 hours --
+def test_a_board_is_complete_only_when_the_chain_of_every_activity_reaches_its_last_second(tmp_path):
+    a = activity(1, start=1000, last=2500)                       # runs from R1 into R2
+    r1 = [footage("73", "R1", 900, 1800), tracks_row("73", "R1")]
+    r2 = [footage("73", "R2", 1800, 3600), tracks_row("73", "R2")]
+    assert build(tmp_path / "r1", [a], r1, today=SOON, now=T0)[0] == []                       # R2 (the bigger) is not up yet
+    assert build(tmp_path / "r2_no_tracks", [a], r1 + r2[:1], today=SOON, now=T0)[0] == []    # R2 is up, its tracks file is not
+    paths, _, _ = build(tmp_path / "all", [a], r1 + r2, today=SOON, now=T0)
+    it = unit_of(tmp_path / "all")["items"][0]
+    assert len(paths) == 1 and len(it["parts"]) == 2 and it["truncated"] is False
+    assert unit_of(tmp_path / "all")["counts"]["drawn_by"] == "complete"
+
+
+def test_a_clip_with_a_missing_continuation_waits_instead_of_freezing_cut(tmp_path):
+    a = activity(1, start=1000, last=2500, tracks=((12, 1001.0),))
+    media = [footage("73", "R1", 900, 1800), tracks_row("73", "R1"), footage("73", "R2", 1800, 3600)]  # R2's tracks row missing
+    paths, _, _ = build(tmp_path, [a], media, today=SOON, now=T0)
+    assert paths == [] and unit_of(tmp_path) is None
+
+
+def test_a_board_whose_activity_outlasts_every_recording_is_drawn_by_the_other_rules(tmp_path):
+    a = activity(1, start=1000, last=2500)
+    media = [footage("73", "R1", 900, 1800), tracks_row("73", "R1")]   # nothing carries on, ever
+    assert build(tmp_path, [a], media, today=SOON, now=T0)[0] == []
+    paths, _, _ = build(tmp_path, [a], media, today=SOON, now=T0 + 20 * HOURS)
+    fz = unit_of(tmp_path)
+    assert len(paths) == 1 and fz["counts"]["drawn_by"] == "stable" and fz["items"][0]["truncated"] is True
+
+
+def test_twelve_hours_of_an_unchanged_set_is_not_taken_for_stopped_uploads(tmp_path):
+    partial = [footage("73", "S1", 900, 2000), tracks_row("73", "S1")]  # S2, which holds activity 2, comes tonight
+    assert build(tmp_path, two_starts(), partial, today=SOON, now=T0)[0] == []                  # 08:00: waiting
+    assert build(tmp_path, two_starts(), partial, today=SOON, now=T0 + 12 * HOURS)[0] == []     # a 20:00 run by hand: still waiting
+    assert build(tmp_path, two_starts(), partial, today=SOON, now=T0 + 19 * HOURS)[0] == []
+    paths, _, _ = build(tmp_path, two_starts(), partial, today=SOON, now=T0 + 20 * HOURS)       # the whole 18 h gap has passed
+    assert len(paths) == 1 and unit_of(tmp_path)["counts"]["drawn_by"] == "stable"
+
+
+def test_the_unit_says_which_rule_drew_it(tmp_path):
+    build(tmp_path / "week", two_starts(), [], today=date(2026, 12, 4), now=T0)
+    assert unit_of(tmp_path / "week")["counts"]["drawn_by"] == "week_old"
+    build(tmp_path / "complete", two_starts(), held_media(), today=SOON, now=T0)
+    assert unit_of(tmp_path / "complete")["counts"]["drawn_by"] == "complete"
+
+
+# ------------------------------------------------------------------------- I3: a durable write --
+def test_frozen_json_is_written_with_the_same_fsynced_atomic_write(tmp_path, monkeypatch):
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    build(tmp_path, two_starts(), held_media(), today=SOON, now=T0)
+    # media.json and frozen.json are each written through _atomic_json: two syncs for one unit
+    assert len(synced) >= 2
+    assert not list((tmp_path / "verify" / "act").rglob("*.tmp"))
+    assert not os.access(unit_dir(tmp_path) / "frozen.json", os.W_OK)
+
+
+def _unreadable(tmp_path, with_marks=False, did="73"):
+    u = unit_dir(tmp_path, did)
+    u.mkdir(parents=True)
+    (u / "frozen.json").write_text("")  # what a power cut after a rename without a sync can leave
+    if with_marks:
+        (u / "act_marks.json").write_text(json.dumps({"answers": {"0": "holding"}, "done": False, "reviewer": ""}))
+    return u
+
+
+def test_the_list_shows_an_unreadable_unit_and_still_works(tmp_path):
+    good, _, _ = build(tmp_path / "ok", two_starts("74"), held_media("74"), today=SOON, now=T0)
+    root = tmp_path / "ok" / "verify"
+    u = root / "act" / f"5_{DAY}_73"
+    u.mkdir(parents=True)
+    (u / "frozen.json").write_text("{not json")
+    page = act.index_html(act.ActStore(root))
+    assert "unreadable" in page and f"5_{DAY}_73" in page and f"5_{DAY}_74" in page
+
+
+def test_an_unreadable_unit_without_answers_is_drawn_again(tmp_path):
+    _unreadable(tmp_path)
+    log = Log()
+    paths, _, _ = build(tmp_path, two_starts(), held_media(), today=SOON, now=T0, log=log)
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_73"] and unit_of(tmp_path)["items"]
+    assert any("unreadable" in line for line in log)
+
+
+def test_an_unreadable_unit_with_answers_is_never_redrawn(tmp_path):
+    u = _unreadable(tmp_path, with_marks=True)
+    log = Log()
+    paths, client, _ = build(tmp_path, two_starts(), held_media(), today=SOON, now=T0, log=log)
+    assert paths == [] and (u / "frozen.json").read_text() == "" and (u / "act_marks.json").exists()
+    assert any("unreadable" in line and "answers" in line for line in log)
+
+
+# ---------------------------------------------------------------------- I4: one board's failure --
+def test_a_cut_download_of_one_boards_tracks_does_not_stop_the_others(tmp_path):
+    acts = two_starts("73") + two_starts("74")
+    media = held_media("73") + held_media("74")
+
+    class Cut(Files):
+        def __call__(self, url):
+            raise http.client.IncompleteRead(b"x", 10)
+
+    paths, _, _ = build(tmp_path, acts, media, Cut(), today=SOON, now=T0)
+    assert sorted(p.parent.name for p in paths) == [f"5_{DAY}_73", f"5_{DAY}_74"]
+    assert all(it["no_box"] for it in unit_of(tmp_path, "74")["items"])
+
+
+def test_an_unexpected_error_on_one_board_skips_it_and_keeps_the_day_open(tmp_path, monkeypatch):
+    acts = two_starts("73") + two_starts("74")
+    media = held_media("73") + held_media("74")
+    real, calls = act._sample, []
+
+    def boom(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("a bug on the first board")
+        return real(*a, **k)
+
+    monkeypatch.setattr(act, "_sample", boom)
+    log = Log()
+    paths, _, _ = build(tmp_path, acts, media, today=date(2026, 12, 4), now=T0, log=log)  # a final day
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_74"] and unit_of(tmp_path, "73") is None
+    assert any("73" in line and "RuntimeError" in line for line in log)
+    assert not (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()  # a board failed: the day stays open
+    monkeypatch.setattr(act, "_sample", real)
+    paths, _, _ = build(tmp_path, acts, media, today=date(2026, 12, 5), now=T0)
+    assert [p.parent.name for p in paths] == [f"5_{DAY}_73"]
+    assert (tmp_path / "verify" / "act" / f"5_{DAY}.final").exists()
+
+
+# -------------------------------------------------------------------- I8: what the weight is --
+def test_a_pooled_cell_shows_all_the_volume_pulled_and_the_volume_that_weighs(tmp_path):
+    scored = _answered("73", "holding", 5, 5, 10)
+    not_scored = (_unit("73", [_it(0, "73", "holding")], {"holding": 90}), {"0": "cant_tell"})
+    p = _pool(scored, not_scored)
+    cell = p["cells"][0]
+    assert (cell["pulled"], cell["volume"]) == (100, 10) and p["excluded"]["volume"] == 90
+    root = tmp_path / "verify"
+    for k, (fz, ans) in enumerate((scored, not_scored)):
+        fz = fz | {"day": f"2026-11-2{k}", "facility_id": "5"}
+        d = root / "act" / f"5_2026-11-2{k}_73"
+        d.mkdir(parents=True)
+        (d / "frozen.json").write_text(json.dumps(fz))
+        (d / "act_marks.json").write_text(json.dumps({"answers": ans, "done": True, "reviewer": ""}))
+    page = act.index_html(act.ActStore(root))
+    assert "pulled (all days)" in page and "pulled on days with a scored answer (the weight)" in page
+    assert "<td>100</td><td>10</td>" in page
+
+
+# ------------------------------------------------------------------ the player, under node --
+PLAYER_NODE = shutil.which("node")
+HARNESS = Path(__file__).with_name("player_harness.js")
+
+
+def _player(tmp_path, scenario, parts):
+    """Run the page's own script against the fake video of ``player_harness.js``; -> its JSON answer."""
+    data = act.page_data("5_2026-11-27_73", {"day": DAY, "items": [{"i": 0, "parts": [
+        {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
+        for j, (a, b) in enumerate(parts)]}]})
+    data["options"] = [["holding", "x"]]
+    page = act.night_html(data)
+    script = tmp_path / "player.js"
+    script.write_text(page.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
+    out = subprocess.run([PLAYER_NODE, str(HARNESS), str(script), scenario], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+needs_node = pytest.mark.skipif(PLAYER_NODE is None, reason="node is not installed: run tests/player_harness.js by hand")
+
+
+@needs_node
+def test_a_clip_whose_last_file_is_shorter_than_its_end_stops_there_and_replays_from_the_clips_start(tmp_path):
+    out = _player(tmp_path, "ended_early", [(995, 1800)])  # the mp4 is 0.6 s shorter than the clip's nominal end
+    assert "start of the clip" in out["toggle_after_end"]
+    assert out["plays"][-1]["t"] == 995  # never 0:00 of the recording
+
+
+@needs_node
+def test_a_part_that_cannot_be_played_says_so_and_leaves_the_answers_usable(tmp_path):
+    out = _player(tmp_path, "error", [(995, 1800), (0, 705)])
+    assert out["src"].endswith("/video/0/1")
+    assert "这一段录像打不开" in out["note"] and "看不清" in out["note"] and out["note_hidden"] is False
+    assert out["toggle"] == "Play" and out["answer_posted"] is True
+    assert out["note_after_load_hidden"] is True  # the next load clears the note
+
+
+@needs_node
+def test_the_player_still_goes_on_from_part_to_part_and_replays(tmp_path):
+    out = _player(tmp_path, "switch", [(995, 1800), (0, 705)])
+    assert out["start"] == 995 and out["src"].endswith("/video/0/1") and out["part2_start"] == 0
+    assert out["stopped"] is True and "start of the clip" in out["toggle"]
+    assert out["plays"][-1]["t"] == 995 and out["plays"][-1]["src"].endswith("/video/0/0")  # replay: part 0, its clip_from

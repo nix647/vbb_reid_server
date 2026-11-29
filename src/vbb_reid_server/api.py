@@ -171,6 +171,21 @@ class BackendClient:
         return rows, tz
 
 
+    def pull_activities(self, facility_id: int, day: str) -> list[dict]:
+        """One facility-day's camera-seen activities (the activity check page; ``worker/activities/pull``), all pages."""
+        rows: list[dict] = []
+        for page in self.pages("worker/activities/pull", {"facility_id": facility_id, "day": day}):
+            rows.extend(page.get("activities") or [])
+        return rows
+
+    def pull_media(self, facility_id: int, day: str) -> list[dict]:
+        """The footage and track-box files (links, session ids, wall times) of the boards that saw activities that day;
+        one answer, not paged (``worker/media/pull``)."""
+        data = self.call("worker/media/pull", {"facility_id": facility_id, "day": day})
+        if not isinstance(data, dict):
+            raise BackendError("worker/media/pull", "bad data", "answer is not an object")
+        return data.get("media") or []
+
     def pull_references(self, facility_id: int, since_ts: int) -> tuple[list[dict], list[dict], str | None]:
         refs: list[dict] = []
         roster: list[dict] | None = None

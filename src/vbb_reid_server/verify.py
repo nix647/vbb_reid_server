@@ -330,9 +330,11 @@ def _direct_opener():
 
 
 class Store:
-    def __init__(self, root: Path, fetch=None):
+    def __init__(self, root: Path, fetch=None, open_video=None):
+        from .act import ActStore  # imported late: act.py imports this module
         self.root = Path(root)
         self.fetch = fetch or (lambda url: _direct_opener().open(url, timeout=15).read())
+        self.act = ActStore(self.root, open_video)  # the activity check's nights, under <root>/act
 
     def nights(self) -> list[str]:
         return sorted((p.name for p in self.root.iterdir() if NIGHT_RE.match(p.name) and (p / "frozen.json").exists()),
@@ -548,6 +550,9 @@ def make_handler(store: Store, bind: str = LOOPBACK):
             parts = [p for p in self.path.split("?")[0].split("/") if p]
             if not parts:
                 return self._send(200, index_html(store).encode(), "text/html; charset=utf-8")
+            if parts[0] == "act":  # the activity check (act.py)
+                from .act import handle_get
+                return handle_get(self, store.act, parts)
             if parts[0] == "n" and len(parts) in (2, 3):
                 fz = store.frozen(parts[1])
                 if fz is None:
@@ -587,6 +592,9 @@ def make_handler(store: Store, bind: str = LOOPBACK):
             if not (self._loopback() and self.headers.get("X-Review") == "1"
                     and (self.headers.get("Content-Type") or "").startswith("application/json")):
                 return self._send(403, b"refused", "text/plain")
+            if len(parts) == 3 and parts[0] == "act" and parts[2] == "marks":  # one answer, or the night done (act.py)
+                from .act import handle_post
+                return handle_post(self, store.act, parts)
             if len(parts) == 3 and parts[0] == "fix" and parts[1] == "p" and _ID_RE.match(parts[2]):
                 size = int(self.headers.get("Content-Length") or 0)
                 if size > MAX_POST:
