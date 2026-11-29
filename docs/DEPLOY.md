@@ -198,15 +198,15 @@ Owner 2026-11-19 (plan decision 37). Open `http://localhost:8770/fix` through th
 
 A second page on the same server (`verify-serve`, same address, no login): each morning one reviewer watches a random sample of camera-seen activities (`v_person_activities`), with a red box around the person, and says what the boxed person is doing. The page never shows what the system said. The per-kind agreement is the first measured accuracy of the activity layer.
 
-Needs the backend's `/worker/activities/pull` and `/worker/media/pull` (`vbb_device` with `vbb/nursery` holding `pullMachineActivities`), so deploy those first. The same worker token is used.
+Needs the backend's `/worker/activities/pull` and `/worker/media/pull` (`vbb_device` with `vbb/nursery` holding `pullMachineActivities`), so deploy those first. Facility 5 has its own root and token on the box (`VBB_RUN_ROOT=/vmdata/vbb_eval/vbb_run_f5`, `VBB_RUN_TOKEN_FILE=~/.config/vbb_reid_server/worker_f5.token`) and its own check page (`verify-serve` on port 8771, root `vbb_run_f5/verify`); every line below sets both, or the run uses facility 3's token and root.
 
-**The unit** is one board's day: `/vmdata/vbb_eval/vbb_run/verify/act/<facility>_<day>_<did>/` with `frozen.json` (read-only), `act_marks.json` and `act_marks.log`. A board is its own unit so that its day is drawn once its own footage is complete, whatever the other boards have uploaded.
+**The unit** is one board's day: `$VBB_RUN_ROOT/verify/act/<facility>_<day>_<did>/` with `frozen.json` (read-only), `act_marks.json` and `act_marks.log`. A board is its own unit so that its day is drawn once its own footage is complete, whatever the other boards have uploaded.
 
 **Schedule.** 08:00 Shanghai, after the boards' 00:30–06:30 uploads. The box clock is UTC, so 08:00 Shanghai is written as 00:00. The activity layer is on only for boards 73 and 74, which are in facility 5; `VBB_ACT_FACILITIES` (default `5`) lists the facilities:
 
 ```text
 # Activity check draw: 08:00 Shanghai. The box clock is UTC, so it is written as 00:00.
-0 0 * * * /home/dosomi/dev/vbb_reid_server/scripts/act_build.sh
+0 0 * * * VBB_RUN_ROOT=/vmdata/vbb_eval/vbb_run_f5 VBB_RUN_TOKEN_FILE=/home/dosomi/.config/vbb_reid_server/worker_f5.token /home/dosomi/dev/vbb_reid_server/scripts/act_build.sh
 ```
 
 Each run goes over yesterday and the 7 days before it (`act-build --day auto --back 7`), newest first. For each day:
@@ -220,6 +220,7 @@ Each run goes over yesterday and the 7 days before it (`act-build --day auto --b
 **Run it once by hand** (one named day, or the default sweep):
 
 ```bash
+export VBB_RUN_ROOT=/vmdata/vbb_eval/vbb_run_f5 VBB_RUN_TOKEN_FILE=$HOME/.config/vbb_reid_server/worker_f5.token
 /home/dosomi/dev/vbb_reid_server/scripts/act_build.sh --day 2026-11-27
 /home/dosomi/dev/vbb_reid_server/scripts/act_build.sh
 ```
