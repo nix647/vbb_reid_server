@@ -497,7 +497,29 @@ def cmd_corrections(args) -> None:
 
 def cmd_verify_serve(args) -> None:
     from .verify import serve
-    serve(Path(args.root), args.port, bind=args.bind)
+    kw = {"bind": args.bind}
+    if args.follow_dir:
+        kw["follow_dir"] = Path(args.follow_dir)
+    try:
+        serve(Path(args.root), args.port, **kw)
+    except ValueError as e:  # the gap check's folder is not private, or lies inside the root
+        raise SystemExit(f"[verify-serve] {e}") from None
+
+
+def cmd_follow_check_build(args) -> None:
+    from . import follow_check
+    from .api import BackendClient
+    try:
+        client = BackendClient(args.backend, _read_token(args.token_file))
+    except ValueError as e:  # the message never contains the token
+        raise SystemExit(str(e)) from None
+    try:
+        follow_check.build(client, Path(args.dir), int(args.facility), seed=args.seed,
+                           root=Path(args.root) if args.root else None)
+    except ValueError as e:
+        raise SystemExit(f"[follow-check-build] nothing written: {e}") from None
+    except Exception as e:  # never echo the token
+        raise SystemExit(f"[follow-check-build] FAILED, nothing written: {client.redact(f'{e.__class__.__name__}: {e}')}") from None
 
 
 def cmd_quality_report(args) -> None:
@@ -825,7 +847,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8770)
     sp.add_argument("--bind", default="127.0.0.1", help="the address to listen on: 127.0.0.1 (ssh tunnel), or the box's "
                     "office address for anyone on that network, with no login (owner 2026-11-23)")
+    sp.add_argument("--follow-dir", help="also serve the gap check (/follow) from this private folder (mode 700, outside "
+                    "--root), where follow-check-build wrote its list")
     sp.set_defaults(fn=cmd_verify_serve)
+
+    sp = sub.add_parser("follow-check-build", help="the gap check's list (#69): picks gaps from follow_trial's saved boxes "
+                                                   "in the private folder and finds their recordings; once")
+    sp.add_argument("--backend", required=True, help="device backend base URL, e.g. https://host/api")
+    sp.add_argument("--token-file", required=True,
+                    help="file holding the worker token (mode 600); never pass the token on the command line")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--dir", required=True, help="the private folder (mode 700) holding follow_boxes_*.json")
+    sp.add_argument("--seed", default="1", help="the random draw's and the order's seed (default 1)")
+    sp.add_argument("--root", default=os.path.join(os.environ.get("VBB_RUN_ROOT", "/vmdata/vbb_eval/vbb_run"), "verify"),
+                    help="the page's root: the folder must not lie inside it")
+    sp.set_defaults(fn=cmd_follow_check_build)
 
     sp = sub.add_parser("doctor")
     sp.add_argument("--models", help="model config JSON to load as a test")

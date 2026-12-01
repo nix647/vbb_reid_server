@@ -233,6 +233,28 @@ The log is `logs/act_<time>.log`, and a failure adds a line to `FAILED`, as for 
 
 **Reading the numbers.** A unit's page shows, per answer group, agree / scored with the 97.5 % lower bound (rounded down to 0.1 %; it holds because the draw within one board, day and group is a uniform random subset of the clips that had a recording), and an overall figure weighted by each group's pulled volume, with no bound; it also says how much of the volume has no scored answer. `/act` pools finished units over days with NO bound anywhere: each day's rate for a board and group counts by that day's pulled volume of the group (days with nothing scored are left out and reported), and across boards and overall the cells count by their volume. Both pages show what became of each board's day: pulled, with video, no video, truncated, no box, drawn, and drawn by (complete, stable or week_old, also kept in `counts.drawn_by` of `frozen.json`). In `/act`'s board and group rows, "pulled (all days)" is everything the board had of that group, and "pulled on days with a scored answer (the weight)" is the part that weighs in the average. One board's failure while drawing is logged and the board skipped; the other boards are drawn, and a week-old day is closed only when none failed.
 
+## Gap check (#69, owner 2026-12-01)
+
+A third page on the facility 5 check page (`/follow`), for one hand check of SAM 3's following. The trial `follow_trial.py --save-boxes` (runs A and B, 2026-12-01; the trial script is not in this repo yet, since it runs SAM 3 through Ultralytics, whose licence is the owner's decision) saved, as numbers, what SAM 3 followed across the gaps between two red boxes of one activity. The page shows a fixed list of those gaps: the red box where the board had it and, inside the gap, a blue box where SAM 3's forward and backward runs agree. The reviewer says whether the blue box ever went to someone else. The answers decide, per gap length, whether SAM 3 may draw a box on its own.
+
+**The folder.** Everything stays in one private folder outside the page's root, never under `vbb_run_f5/verify` (the office network reaches that root through the page): `/home/dosomi/follow_check`, mode 700, holding the trial's `follow_boxes_A.json` and `follow_boxes_B.json` (mode 600), then `follow_list.json` (mode 400), `follow_marks.json` and `follow_marks.log` (mode 600). Both commands below refuse a folder that is a link, belongs to another user, is open to anyone else, or lies inside the root.
+
+**Build the list once:**
+
+```bash
+/home/dosomi/dev/ReID/.venv/bin/vbb-reid-server follow-check-build --backend https://vbb.yuexingren.cn \
+  --token-file /home/dosomi/.config/vbb_reid_server/worker_f5.token --facility 5 \
+  --dir /home/dosomi/follow_check --root /vmdata/vbb_eval/vbb_run_f5/verify
+```
+
+It reads every `follow_boxes_*.json` in the folder and refuses a file of another format, a run that did not end with code 0, another facility, or a day from 2026-11-29 on (those days are kept for the final reading). It takes only gaps where both runs hold, since a box would be drawn only on those, in this order: every gap of 60 s or more; every gap where the agreed box sits on a track the labels give to someone else; every gap where a kept box is not where the base linking rules put their box; every gap where a kept box sits on a track seen beside the red box at the same moment; then 12 drawn at random from the rest (seed 1). The order is mixed. Each gap's recording is the board's footage that began at the saved start, from the backend's footage list (one call per day). If a gap has no such recording, or two, nothing is written and the command names those gaps: the list is built once, so it is never built without one. The clip runs from 5 s before the gap to 5 s after it. A list that exists is never built again, because the answers refer to its clips.
+
+**Serve it** by adding `--follow-dir /home/dosomi/follow_check` to the facility 5 `verify-serve` line (port 8771, root `vbb_run_f5/verify`), then restarting that server. Without the option, `/follow` does not exist.
+
+**Review.** Open `/follow` on the check page's address. The browser gets only each clip's address on this server, its times and the boxes: not why a gap was picked, its day, board or activity, nor a link to the picture site. Three answers: the blue box did not go to someone else / did / can't tell. "Mark done" opens `/follow/results` and closes the list. The results apply the reading fixed before the runs, per gap length: one gap where the blue box went to someone else rules out SAM 3 drawing alone for that length; otherwise more than a third "can't tell" (an unanswered gap counts as one) leaves the length undecided.
+
+**Afterwards** the whole folder is deleted once the owner has given the hand check's answer.
+
 ## Known gaps
 
 - `vbb_contracts` is not merged: `machine_labels.md` is on its `claude/wonderful-hawking-vpm3va` branch, and it belongs to someone else.

@@ -330,11 +330,15 @@ def _direct_opener():
 
 
 class Store:
-    def __init__(self, root: Path, fetch=None, open_video=None):
+    def __init__(self, root: Path, fetch=None, open_video=None, follow_dir=None):
         from .act import ActStore  # imported late: act.py imports this module
         self.root = Path(root)
         self.fetch = fetch or (lambda url: _direct_opener().open(url, timeout=15).read())
         self.act = ActStore(self.root, open_video)  # the activity check's nights, under <root>/act
+        self.follow = None  # the gap check (follow_check.py): only with a private folder named, outside the root
+        if follow_dir is not None:
+            from .follow_check import FollowStore
+            self.follow = FollowStore(follow_dir, self.root, open_video)
 
     def nights(self) -> list[str]:
         return sorted((p.name for p in self.root.iterdir() if NIGHT_RE.match(p.name) and (p / "frozen.json").exists()),
@@ -553,6 +557,11 @@ def make_handler(store: Store, bind: str = LOOPBACK):
             if parts[0] == "act":  # the activity check (act.py)
                 from .act import handle_get
                 return handle_get(self, store.act, parts)
+            if parts[0] == "follow":  # the gap check (follow_check.py), when the server was given its folder
+                if store.follow is None:
+                    return self._send(404, b"not found", "text/plain")
+                from .follow_check import handle_get as follow_get
+                return follow_get(self, store.follow, parts)
             if parts[0] == "n" and len(parts) in (2, 3):
                 fz = store.frozen(parts[1])
                 if fz is None:
@@ -595,6 +604,11 @@ def make_handler(store: Store, bind: str = LOOPBACK):
             if len(parts) == 3 and parts[0] == "act" and parts[2] == "marks":  # one answer, or the night done (act.py)
                 from .act import handle_post
                 return handle_post(self, store.act, parts)
+            if parts == ["follow", "marks"]:  # one answer, or the gap list done (follow_check.py)
+                if store.follow is None:
+                    return self._send(404, b"not found", "text/plain")
+                from .follow_check import handle_post as follow_post
+                return follow_post(self, store.follow, parts)
             if len(parts) == 3 and parts[0] == "fix" and parts[1] == "p" and _ID_RE.match(parts[2]):
                 size = int(self.headers.get("Content-Length") or 0)
                 if size > MAX_POST:
@@ -628,10 +642,12 @@ def make_handler(store: Store, bind: str = LOOPBACK):
     return H
 
 
-def serve(root: Path, port: int, log=print, bind: str = LOOPBACK) -> None:
-    handler = make_handler(Store(root), bind)
+def serve(root: Path, port: int, log=print, bind: str = LOOPBACK, follow_dir=None) -> None:
+    handler = make_handler(Store(root, follow_dir=follow_dir), bind)
     httpd = ThreadingHTTPServer((bind, port), handler)
     log(f"[verify] serving {root} on http://{bind}:{port}/ (Ctrl-C or closing ssh stops it)")
+    if follow_dir is not None:
+        log(f"[verify] the gap check at http://{bind}:{port}/follow, from {follow_dir}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
