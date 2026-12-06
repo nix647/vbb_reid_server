@@ -255,6 +255,16 @@ It reads every `follow_boxes_*.json` in the folder and refuses a file of another
 
 **Afterwards** the whole folder is deleted once the owner has given the hand check's answer.
 
+**The final reading (#78, owner 2026-12-06, plan #49).** The same check, once, on the days kept unread (from 2026-11-29 on). The trial runs with `--final-reading` and the flags of runs A and B, saving its boxes into a new private folder (`/home/dosomi/follow_final`, mode 700, outside the root). Then:
+
+```bash
+/home/dosomi/dev/ReID/.venv/bin/vbb-reid-server follow-check-build --final-reading --backend https://vbb.yuexingren.cn \
+  --token-file /home/dosomi/.config/vbb_reid_server/worker_f5.token --facility 5 \
+  --dir /home/dosomi/follow_final --root /vmdata/vbb_eval/vbb_run_f5/verify
+```
+
+With `--final-reading` the build takes only days from 2026-11-29 on (any earlier day stops it; without the flag those days stop it), draws 4 gaps per gap length at random (fewer where a length has fewer) from the gaps where both runs hold and at least one box inside is kept, and shows as the blue box only the kept boxes: exactly what the activity check would draw. The list records `"mode": "final"`. It is served and read as above, with `--follow-dir /home/dosomi/follow_final`.
+
 ## Known gaps
 
 - `vbb_contracts` is not merged: `machine_labels.md` is on its `claude/wonderful-hawking-vpm3va` branch, and it belongs to someone else.

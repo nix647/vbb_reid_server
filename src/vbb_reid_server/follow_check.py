@@ -18,6 +18,11 @@ undecided.
   a gap was picked, its day, board or activity, or a link to the picture site. Results open only after "Mark done", and a
   list marked done takes no more answers.
 
+The final reading (#78, owner 2026-12-06, plan #49): ``follow-check-build --final-reading`` builds the same kind of list from
+trial runs on the days kept unread (from 2026-11-29 on, and only those), drawing ``FINAL_PER_LENGTH`` gaps at random per gap
+length from the gaps where both runs hold and at least one box is kept, and the blue box shows only the kept boxes: exactly
+what the activity check would draw. The reading is the same.
+
 The folder must belong to the user running this, be closed to everyone else (mode 700) and lie outside the page's root,
 which the office network reaches through the page. Every file written there is mode 600 (the list 400).
 """
@@ -53,8 +58,10 @@ GROUPS: list[tuple[str, str]] = [
     ("clash", "a kept box is not where the base linking rules put their box"),
     ("beside", "a kept box sits on a track seen beside the red box at the same moment"),
     ("random", "drawn at random from the other gaps"),
+    ("final", "drawn at random, 4 per gap length, from the days kept for the final reading"),
 ]
 N_RANDOM = 12
+FINAL_PER_LENGTH = 4
 PAD_S = 5.0          # the clip runs from this long before the gap to this long after it (the red boxes saved with a gap)
 START_TOL_S = 0.001  # a gap's recording is the board's footage whose start is this near the saved start
 RED_NEAR_S = 0.5     # the activity check's rule: a red box is drawn within 0.5 s of its moment
@@ -156,9 +163,9 @@ def _check_stretch(s, where: str) -> None:
             raise ValueError(f"{where}: bad frame")
 
 
-def read_input(path: Path, facility) -> dict:
+def read_input(path: Path, facility, final: bool = False) -> dict:
     """One file of ``follow_trial --save-boxes``, checked: its format, a run that ended well, this facility, and no day
-    kept for the final reading. -> its contents. Raises ValueError."""
+    kept for the final reading; with ``final``, only such days. -> its contents. Raises ValueError."""
     raw = path.read_bytes()
     try:
         data = json.loads(raw)
@@ -174,7 +181,9 @@ def read_input(path: Path, facility) -> dict:
         raise ValueError(f"{path.name}: no gaps")
     for k, s in enumerate(data["stretches"]):
         _check_stretch(s, f"{path.name}, gap {k}")
-        if s["day"] >= HELD_OUT_FROM:
+        if final and s["day"] < HELD_OUT_FROM:
+            raise ValueError(f"{path.name}, gap {k}: day {s['day']} is not one kept for the final reading")
+        if not final and s["day"] >= HELD_OUT_FROM:
             raise ValueError(f"{path.name}, gap {k}: day {s['day']} is kept for the final reading")
     data["_md5"] = hashlib.md5(raw).hexdigest()
     return data
@@ -182,6 +191,11 @@ def read_input(path: Path, facility) -> dict:
 
 def _agreed_inside(s: dict) -> list[dict]:
     return [f for f in s["frames"] if f.get("in") is True and f.get("a") is not None]
+
+
+def _kept_inside(s: dict) -> list[dict]:
+    """The frames inside the gap with a box the activity check would draw: the runs agree and the box is kept."""
+    return [f for f in _agreed_inside(s) if f.get("kept") is True]
 
 
 def group_of(s: dict) -> str | None:
@@ -225,6 +239,23 @@ def pick(stretches: list[dict], seed, n_random: int = N_RANDOM) -> list[tuple[st
     return picks
 
 
+def pick_final(stretches: list[dict], seed, per_length: int = FINAL_PER_LENGTH) -> list[tuple[str, dict]]:
+    """The final reading's draw: up to ``per_length`` gaps per gap length, at random, from the gaps where both runs hold
+    and at least one box inside is kept; in a seeded mixed order. A gap saved twice counts once."""
+    seen, pool = set(), defaultdict(list)
+    for s in sorted(stretches, key=_key):
+        k = _key(s)
+        if k in seen:
+            continue
+        seen.add(k)
+        if s.get("how") == BOTH_HOLD and _kept_inside(s):
+            pool[s["group"]].append(s)
+    rng = random.Random(f"follow-final:{seed}")
+    picks = [("final", s) for n in LENGTHS for s in rng.sample(pool[n], min(per_length, len(pool[n])))]
+    rng.shuffle(picks)
+    return picks
+
+
 # ------------------------------------------------------------------------------------- the build --
 def _recordings(media: list, did: str, start: float) -> list[dict]:
     """The board's recordings that began at the saved start, one per link."""
@@ -237,9 +268,10 @@ def _recordings(media: list, did: str, start: float) -> list[dict]:
     return list(hits.values())
 
 
-def build(client, folder, facility, seed=1, root=None, log=print, now: float | None = None) -> Path:
+def build(client, folder, facility, seed=1, root=None, log=print, now: float | None = None, final: bool = False) -> Path:
     """Write ``<folder>/follow_list.json`` once. -> its path. Raises ValueError (nothing written) when the folder is not
-    private, a list is already there, an input is wrong, or a gap's recording is not found exactly once."""
+    private, a list is already there, an input is wrong, or a gap's recording is not found exactly once. ``final``: the
+    final reading's list (only the days kept for it; ``pick_final``; only the kept boxes shown)."""
     folder = private_folder(Path(folder), root)
     out = folder / LIST_FILE
     if out.exists():
@@ -247,11 +279,11 @@ def build(client, folder, facility, seed=1, root=None, log=print, now: float | N
     inputs = sorted(folder.glob(INPUT_GLOB))
     if not inputs:
         raise ValueError(f"no {INPUT_GLOB} in {folder}")
-    read = [(p, read_input(p, facility)) for p in inputs]
+    read = [(p, read_input(p, facility, final)) for p in inputs]
     stretches = [s for _, d in read for s in d["stretches"]]
-    picks = pick(stretches, seed)
+    picks = pick_final(stretches, seed) if final else pick(stretches, seed)
     if not picks:   # an empty list could never be built again
-        raise ValueError("no gap where both runs hold: nothing to check")
+        raise ValueError("no gap where both runs hold" + (" and a box is kept" if final else "") + ": nothing to check")
     media_of: dict[str, list] = {}
     items, missing = [], []
     for group, s in picks:
@@ -265,8 +297,9 @@ def build(client, folder, facility, seed=1, root=None, log=print, now: float | N
         rec = recs[0]
         length = rec["end_ts_wall"] - rec["start_ts_wall"]
         # every frame fed, so that the page's nearest-frame rule holds at the gap's edges; a box only inside the gap and
-        # where the two runs agree, a bare time elsewhere (nothing is drawn there)
-        blue = [[round(f["t"], 3)] + ([round(v, 1) for v in f["a"]] if f.get("in") is True and f.get("a") is not None else [])
+        # where the two runs agree (in the final reading: and the box is kept), a bare time elsewhere (nothing is drawn there)
+        blue = [[round(f["t"], 3)] + ([round(v, 1) for v in f["a"]] if f.get("in") is True and f.get("a") is not None
+                                      and (not final or f.get("kept") is True) else [])
                 for f in s["frames"]]
         items.append({"group": group, "day": s["day"], "did": s["did"], "what": s["what"], "length": s["group"],
                       "near": s.get("near"), "rec_start": s["rec_start"], "video_url": rec["url"],
@@ -277,8 +310,8 @@ def build(client, folder, facility, seed=1, root=None, log=print, now: float | N
         raise ValueError(f"{len(missing)} of {len(picks)} gaps have no single recording: " + "; ".join(missing))
     for i, it in enumerate(items):
         it["i"] = i
-    counts = {g: sum(1 for it in items if it["group"] == g) for g, _ in GROUPS}
-    data = {"format": LIST_FORMAT, "facility": str(facility), "seed": str(seed),
+    counts = {g: n for g, _ in GROUPS if (n := sum(1 for it in items if it["group"] == g))}
+    data = {"format": LIST_FORMAT, "mode": "final" if final else "first", "facility": str(facility), "seed": str(seed),
             "built_at": int(time.time() if now is None else now),
             "inputs": [{"name": p.name, "md5": d["_md5"], "script_md5": d.get("script_md5"), "gaps": len(d["stretches"])}
                        for p, d in read],
@@ -407,7 +440,7 @@ def results_html(fl: dict, mk: dict) -> str:
     cols = ["gaps", "same", "other", "cant_tell", "unanswered"]
     head = "".join(f"<th>{e(x)}</th>" for x in ["gaps", "not on someone else", "on someone else", "can't tell", "unanswered"])
     groups = "".join(f"<tr><td>{e(why)}</td>" + "".join(f"<td>{t['by_group'][g][x]}</td>" for x in cols) + "</tr>"
-                     for g, why in GROUPS)
+                     for g, why in GROUPS if t["by_group"][g]["gaps"])
     lengths = "".join(f"<tr><td>{e(n)}</td>" + "".join(f"<td>{t['by_len'][n][x]}</td>" for x in cols)
                       + f"<td><b>{e(t['reading'][n])}</b></td></tr>" for n in LENGTHS if n in t["by_len"])
     why = dict(GROUPS)

@@ -515,7 +515,7 @@ def cmd_follow_check_build(args) -> None:
         raise SystemExit(str(e)) from None
     try:
         follow_check.build(client, Path(args.dir), int(args.facility), seed=args.seed,
-                           root=Path(args.root) if args.root else None)
+                           root=Path(args.root) if args.root else None, final=args.final_reading)
     except ValueError as e:
         raise SystemExit(f"[follow-check-build] nothing written: {e}") from None
     except Exception as e:  # never echo the token
@@ -861,6 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", default="1", help="the random draw's and the order's seed (default 1)")
     sp.add_argument("--root", default=os.path.join(os.environ.get("VBB_RUN_ROOT", "/vmdata/vbb_eval/vbb_run"), "verify"),
                     help="the page's root: the folder must not lie inside it")
+    sp.add_argument("--final-reading", action="store_true",
+                    help="the final reading's list (#78): only the days kept for it, 4 gaps per length at random, only the "
+                         "boxes the activity check would draw")
     sp.set_defaults(fn=cmd_follow_check_build)
 
     sp = sub.add_parser("doctor")

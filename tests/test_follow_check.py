@@ -676,3 +676,95 @@ def test_the_clip_stops_at_its_end_and_replays_from_its_start(tmp_path):
     out = _player(tmp_path, "ends")
     assert out["first_play"] == 95 and out["paused_at_end"] is True and "start of the clip" in out["toggle"]
     assert out["replay"] == 95
+
+
+# ------------------------------------------------------------------------------ the final reading (#78, owner 2026-12-06) --
+FINAL_DAY = "2026-11-30"
+
+
+def test_the_final_reading_takes_only_the_days_kept_for_it(tmp_path):
+    d = private(tmp_path)
+    with pytest.raises(ValueError, match="gap 1: day 2026-11-28 is not one kept for the final reading"):
+        F.read_input(boxes_file(d, "follow_boxes_X.json", [gap(day="2026-11-29"), gap(day="2026-11-28")]), 5, final=True)
+    assert F.read_input(boxes_file(d, "follow_boxes_X.json", [gap(day="2026-11-29")]), 5, final=True)  # the control
+    with pytest.raises(ValueError, match="final reading"):   # and the first check still refuses those days
+        F.read_input(boxes_file(d, "follow_boxes_X.json", [gap(day="2026-11-29")]), 5)
+
+
+def _kept(t=101.0, kept=True, place=NOBODY):
+    return fr(t, kept=kept, place=place)
+
+
+def test_the_final_draw_is_up_to_four_per_length_among_gaps_with_a_kept_box():
+    sizes = {"1-3 s": 6, "3-10 s": 2, "10-30 s": 5, "30-60 s": 4, "60-120 s": 1, "120-300 s": 7}
+    pool = [gap(what=f"activity {n}-{k}", day=FINAL_DAY, group=n, frames=[_kept()]) for n, m in sizes.items() for k in range(m)]
+    # in a length with fewer gaps than the draw takes, so a gap let in wrongly would be drawn for certain
+    never = [gap(what="activity no kept", day=FINAL_DAY, group="60-120 s", frames=[_kept(kept=False, place=OTHERS)]),
+             gap(what="activity no agree", day=FINAL_DAY, group="60-120 s", frames=[fr(101.0, a=None)]),
+             gap(what="activity outside", day=FINAL_DAY, group="60-120 s", frames=[fr(99.0, inside=False)]),
+             gap(what="activity one run", day=FINAL_DAY, group="60-120 s", how="only the forward run holds", frames=[_kept()])]
+    picks = F.pick_final(pool + never, seed=1)
+    assert {g for g, _ in picks} == {"final"}
+    got = {}
+    for _, s in picks:
+        got[s["group"]] = got.get(s["group"], 0) + 1
+    assert got == {"1-3 s": 4, "3-10 s": 2, "10-30 s": 4, "30-60 s": 4, "60-120 s": 1, "120-300 s": 4}
+    assert not {s["what"] for _, s in picks} & {s["what"] for s in never}
+    again = F.pick_final(list(reversed(pool + never)), seed=1)
+    assert [s["what"] for _, s in again] == [s["what"] for _, s in picks]   # the input's order does not matter
+    assert [s["what"] for _, s in F.pick_final(pool, seed=2)] != [s["what"] for _, s in picks]
+    lengths = [s["group"] for _, s in picks]
+    assert lengths != sorted(lengths, key=F.LENGTHS.index)                   # mixed, not by length
+    lone = next(s for s in pool if s["group"] == "60-120 s")                   # the only one of its length: always drawn
+    assert len(F.pick_final(pool + [dict(lone)], seed=1)) == len(picks)      # a gap saved twice counts once
+
+
+def test_the_final_list_shows_only_the_boxes_the_build_would_draw(tmp_path):
+    g = gap(day=FINAL_DAY, u0=100.0, u1=115.0,
+            frames=[fr(99.5, inside=False), _kept(101.0), _kept(101.2, kept=False, place=NAMED_OTHERS), fr(101.4, a=None),
+                    fr(115.5, inside=False)])
+    d = private(tmp_path)
+    boxes_file(d, "follow_boxes_B.json", [g])
+    F.build(FakeClient([{**footage("73", "S", 1000.0, 2000.0, day=FINAL_DAY), "_day": FINAL_DAY}]), d, 5, log=lambda *_: None, final=True)
+    fl = json.loads((d / F.LIST_FILE).read_text(encoding="utf-8"))
+    it, = fl["items"]
+    assert it["blue"] == [[99.5], [101.0, 10, 20, 110, 220], [101.2], [101.4], [115.5]]
+    assert fl["mode"] == "final" and it["group"] == "final" and fl["counts"] == {"final": 1}
+    res = F.results_html(fl, {"answers": {"0": "same"}, "done": True})
+    assert "drawn at random, 4 per gap length" in res and "a gap of 60 s or more" not in res
+
+
+def test_the_first_list_keeps_showing_every_agreed_box(tmp_path):
+    g = gap(u0=100.0, u1=115.0, frames=[_kept(101.0), _kept(101.2, kept=False, place=NAMED_OTHERS)])
+    _, fl, _ = built(tmp_path, [g])
+    assert fl["items"][0]["blue"] == [[101.0, 10, 20, 110, 220], [101.2, 10, 20, 110, 220]] and fl["mode"] == "first"
+
+
+def test_a_final_reading_with_no_gap_to_check_writes_nothing(tmp_path):
+    d = private(tmp_path)
+    boxes_file(d, "follow_boxes_B.json", [gap(day=FINAL_DAY, frames=[_kept(kept=False, place=OTHERS)])])
+    with pytest.raises(ValueError, match="no gap where both runs hold and a box is kept: nothing to check"):
+        F.build(FakeClient([]), d, 5, log=lambda *_: None, final=True)
+    assert not (d / F.LIST_FILE).exists()
+
+
+def test_follow_check_build_passes_the_final_reading_flag(monkeypatch, tmp_path):
+    d = private(tmp_path)
+    boxes_file(d, "follow_boxes_B.json", [gap(day=FINAL_DAY, frames=[_kept()])])
+    token = tmp_path / "token"
+    token.write_text("t" * 24)
+
+    class Client(FakeClient):
+        def __init__(self, backend, tok):
+            super().__init__([{**footage("73", "S", 1000.0, 2000.0, day=FINAL_DAY), "_day": FINAL_DAY}])
+
+        def redact(self, s):
+            return s
+
+    monkeypatch.setattr("vbb_reid_server.api.BackendClient", Client)
+    base = ["follow-check-build", "--backend", "https://b/api", "--token-file", str(token), "--facility", "5", "--dir", str(d),
+            "--root", str(tmp_path / "verify")]
+    with pytest.raises(SystemExit, match="kept for the final reading"):   # without the flag those days are refused
+        main(base)
+    main(base + ["--final-reading"])
+    assert json.loads((d / F.LIST_FILE).read_text(encoding="utf-8"))["mode"] == "final"
