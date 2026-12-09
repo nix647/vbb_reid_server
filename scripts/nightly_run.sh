@@ -19,6 +19,8 @@ TOKEN_FILE="${VBB_RUN_TOKEN_FILE:-$HOME/.config/vbb_reid_server/worker.token}"
 POINT="${VBB_RUN_POINT:-/vmdata/vbb_eval/out/v015/eval_v4_refs50/point_3_temporal.json}"
 MODELS="${VBB_RUN_MODELS:-/vmdata/vbb_eval/models/buffalo_l_face.json}"
 TEST_LINE="${VBB_RUN_TEST:-0}"
+REFS_REBUILD="${VBB_RUN_REFS_REBUILD:-0}"   # 1: rebuild the check page's reference pictures every night (DHW)
+REFS_FACE_MODEL="${VBB_REFS_FACE_MODEL:-}"  # the cached face model those pictures are checked with (verify-refs)
 RUN_ARGS=()
 VERIFY_ARGS=()
 if [ "$TEST_LINE" = "1" ]; then
@@ -56,9 +58,25 @@ if [ "$rc" -ne 0 ]; then
   echo "$(date -Iseconds) rc=$rc log=$LOG" >> "$ROOT/FAILED"
 fi
 
+REFS="${VBB_VERIFY_REFS:-$ROOT/verify/refs.json}"
+
+# Reference pictures, rebuilt every night where asked (owner 2026-12-09, plan decision 40): from the backend's staff
+# labels someone looked at, so a picture a reviewer removed is refilled and new confirmations come in. Before the
+# draw, so tonight's sample shows them. verify-refs keeps the old file when the new one is much thinner; a failure is
+# recorded and tonight's draw uses the old file. office-linaro's come from the owner's answer files: by hand only.
+if [ "$rc" -eq 0 ] && [ "$#" -eq 0 ] && [ "$REFS_REBUILD" = "1" ]; then
+  if [ -z "$REFS_FACE_MODEL" ]; then
+    echo "$(date -Iseconds) verify-refs skipped: VBB_REFS_FACE_MODEL is not set log=$LOG" >> "$ROOT/FAILED"
+  else
+    timeout --kill-after=1m 30m "$VENV/bin/vbb-reid-server" verify-refs --from-backend --backend "$BACKEND" \
+      --token-file "$TOKEN_FILE" --facility "$FACILITY" --day auto --emb "$ROOT/emb" \
+      --face-model "$REFS_FACE_MODEL" --out "$REFS" >> "$LOG" 2>&1 \
+      || echo "$(date -Iseconds) verify-refs failed log=$LOG" >> "$ROOT/FAILED"
+  fi
+fi
+
 # Verification page: draw tonight's sample once the run is done (skipped for a dry run, an extra-argument
 # run, or when no reference file exists). Its failure is recorded but does not change the run's exit code.
-REFS="${VBB_VERIFY_REFS:-$ROOT/verify/refs.json}"
 if [ "$rc" -eq 0 ] && [ "$#" -eq 0 ] && [ -f "$REFS" ]; then
   "$VENV/bin/vbb-reid-server" verify-build --runs "$ROOT/runs" --refs "$REFS" --out "$ROOT/verify" \
     --facility "$FACILITY" --day auto ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"} >> "$LOG" 2>&1 \

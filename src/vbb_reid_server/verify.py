@@ -27,6 +27,13 @@ night's page or a batch (owner 2026-11-22, plan decision 39). The removal is kep
 ``refs_removed.json`` (plus a line in ``refs_removed.log``), written only by the page server, and can be put back. A
 removed picture is hidden on every page, a rebuild of ``refs.json`` never picks it again, and the nightly job stops
 learning it as that person (``vetting.load_trusted``).
+
+Owner 2026-12-09 (plan decision 40): DHW's ``refs.json`` is rebuilt every night before the draw
+(``scripts/nightly_run.sh`` with ``VBB_RUN_REFS_REBUILD=1``), so a removed picture is refilled and new staff
+confirmations come in; each day gives its clearest face (``pick_references``' ``quality``), and a rebuild that would
+leave far fewer people with pictures keeps the old file (:func:`write_refs`). The backend sends no names, so a reviewer
+types a person's name once on a night's page or a batch: kept on the box only in ``names.json`` (plus ``names.log``),
+written only by the page server, one name per person and no two people with the same one, shown on every page.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ import random
 import re
 import threading
 import time
+import unicodedata
 import urllib.request
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +61,8 @@ MAX_POST = 1 << 20
 NIGHT_RE = re.compile(r"^\d+_\d{4}-\d{2}-\d{2}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")  # a sighting or person id in a /fix path
 _REMOVE_LOCK = threading.Lock()  # the page server is threaded: two removals must not save over each other
+_NAMES_LOCK = threading.Lock()  # likewise two names typed at once
+NAME_MAX = 40
 
 
 # ------------------------------------------------------------------------ references --
@@ -74,10 +84,13 @@ def reviewed_staff_answers(ex, facility: str) -> dict[str, str]:
 
 
 def pick_references(ex, facility: str, answer_files: list[Path], *, one_face, exclude: set[str],
-                    per_person: int = 6, seed: int = 1, answers: dict[str, str] | None = None) -> dict:
+                    per_person: int = 6, seed: int = 1, answers: dict[str, str] | None = None,
+                    quality=None) -> dict:
     """``one_face(sighting) -> bool``: the uploaded picture shows exactly one face. Answers are identity
     keys (the alias file's H1..); a picture with two different answers across files is dropped. ``answers``:
-    more answers (sid -> key) given directly, counted like a file's."""
+    more answers (sid -> key) given directly, counted like a file's. ``quality(sid, day)``: the cached face's raw norm
+    (None ranks last); with it, each day gives its clearest face and the days with the clearest faces go first (owner
+    2026-12-09: a blurry reference is no use to a reviewer), as the board's pictures already do."""
     roster = ex.roster(facility)  # key -> this facility's person_id
     answers_of: dict[str, set[str]] = defaultdict(set)
     for f in answer_files:
@@ -113,6 +126,11 @@ def pick_references(ex, facility: str, answer_files: list[Path], *, one_face, ex
         days = sorted(pool.get(key, {}))
         for d in days:
             rng.shuffle(pool[key][d])
+        if quality is not None:  # ascending, so pop() takes the clearest; the sort is stable: equals keep the shuffle
+            rank = {s.sighting_id: _rank(quality(s.sighting_id, s.day)) for d in days for s in pool[key][d]}
+            for d in days:
+                pool[key][d].sort(key=lambda s: rank[s.sighting_id])
+            days.sort(key=lambda d: (-rank[pool[key][d][-1].sighting_id], d))
         photos = []
         while len(photos) < per_person and any(pool[key][d] for d in days):
             for d in days:  # one per day in turn, so a reviewer doesn't learn one outfit
@@ -122,6 +140,42 @@ def pick_references(ex, facility: str, answer_files: list[Path], *, one_face, ex
         people.append({"person_id": roster[key], "key": key, "name": ex.names.get(key, ""), "photos": photos})
     return {"facility_id": facility, "built_at": int(time.time()), "per_person": per_person,
             "dropped": dict(sorted(dropped.items())), "people": people}
+
+
+def _rank(q) -> float:
+    """A face quality for sorting: None or nan (unknown) ranks below every number."""
+    return float("-inf") if q is None or q != q else float(q)
+
+
+def _with_pictures(refs) -> int:
+    return sum(1 for p in (refs.get("people") or []) if isinstance(p, dict) and p.get("photos")) \
+        if isinstance(refs, dict) else 0
+
+
+def write_refs(path: str | Path, refs: dict) -> None:
+    """Write ``refs.json`` whole or not at all: a temporary file, then a swap (the page and the nightly job read it).
+    A rebuild that would leave fewer than half as many people with pictures as the file it replaces is refused
+    (``ValueError``) and the old file is kept: a backend that answers with nobody's pictures must not empty the page
+    (owner 2026-12-09: rebuilt every night, unattended). Move the old file aside to replace it anyway."""
+    path = Path(path)
+    try:
+        old = _with_pictures(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else 0
+    except (OSError, ValueError):  # unreadable: nothing worth keeping
+        old = 0
+    new = _with_pictures(refs)
+    if old and new < (old + 1) // 2:
+        raise ValueError(f"only {new} people would have reference pictures, against {old} now: {path} kept as it was "
+                         "(move it aside to replace it anyway)")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(refs, indent=1, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def unconfirmed_photos(person: dict) -> list[int]:
@@ -165,6 +219,48 @@ def removed_photos(person: dict, removed: dict) -> list[int]:
     """Indexes of a person's reference photos a reviewer removed from that person (``removed``: :func:`load_removed`)."""
     pid = str(person.get("person_id"))
     return [j for j, ph in enumerate(person.get("photos") or []) if pid in removed.get(str(ph.get("sighting_id")), {})]
+
+
+# ------------------------------------------------------------------------ names typed on the page --
+def names_path(verify_root: str | Path) -> Path:
+    return Path(verify_root) / "names.json"
+
+
+def _names_file(f: Path) -> dict:
+    """The names file as written ({} when absent or not an object). One that isn't JSON raises ``ValueError`` naming it,
+    so the page never saves over it."""
+    try:
+        data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{f.name} (names typed on the page) is not readable: {e}") from None
+    return data if isinstance(data, dict) else {}
+
+
+def load_names(verify_root: str | Path) -> dict[str, str]:
+    """person_id -> the name a reviewer typed on the page (owner 2026-12-09, plan decision 40). Written only by
+    :meth:`Store.set_name`; a row that isn't a name is skipped, and a file that isn't JSON raises (:func:`_names_file`)."""
+    rows = _names_file(names_path(verify_root)).get("names")
+    return {str(pid): r["name"] for pid, r in (rows.items() if isinstance(rows, dict) else ())
+            if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()}
+
+
+def clean_name(name) -> str:
+    """One line of at most ``NAME_MAX`` characters, runs of spaces made one ('' clears the name); ``ValueError`` for
+    anything else, control and invisible characters included."""
+    if not isinstance(name, str):
+        raise ValueError("the name must be text")
+    name = " ".join(name.split())
+    if len(name) > NAME_MAX:
+        raise ValueError(f"a name has at most {NAME_MAX} characters")
+    if any(unicodedata.category(c).startswith("C") for c in name):
+        raise ValueError("the name has a character that can't be shown")
+    return name
+
+
+def person_label(key: str, name: str = "") -> str:
+    """How the pages show a person: the name beside a short form of the key (a long id shows only its last four
+    characters), or the key alone."""
+    return f"{name} · {key if len(key) <= 8 else '…' + key[-4:]}" if name else key
 
 
 def add_board_references(refs: dict, ex, facility: str, pulled: dict[str, list[dict]], *, one_face, quality,
@@ -448,6 +544,66 @@ class Store:
             raise ValueError("the reference pictures changed since this page loaded: reload it")
         return self.set_removed(rj.get("people") or [], str(rj.get("facility_id") or ""), body)
 
+    def names(self) -> dict[str, str]:
+        """The typed names, for showing: {} when the file is unreadable, so the pages still open (the list page says
+        why, :meth:`names_error`)."""
+        try:
+            return load_names(self.root)
+        except ValueError:
+            return {}
+
+    def names_error(self) -> str:
+        try:
+            load_names(self.root)
+        except ValueError as e:
+            return str(e)
+        return ""
+
+    def set_name(self, people: list, body) -> dict:
+        """Name ``people[ref]`` (``body``: ``ref``, ``name``, ``reviewer``; an empty name clears it). Refused
+        (``ValueError``, nothing saved) unless it names a person on the page, and when the name is already another
+        person's, typed or from the alias file (case and spacing aside). -> the saved name and the person's label."""
+        if not isinstance(body, dict):
+            raise ValueError("the change must be an object")
+        ref = body.get("ref")
+        if type(ref) is not int or ref < 0:
+            raise ValueError("ref must be a person number")
+        try:
+            p = people[ref]
+            pid, key = str(p["person_id"]), str(p["key"])
+        except (IndexError, KeyError, TypeError):
+            raise ValueError("no such person on this page") from None
+        name = clean_name(body.get("name"))
+        reviewer = str(body.get("reviewer") or "")[:40]
+        stamp = int(time.time())
+        with _NAMES_LOCK:
+            f = names_path(self.root)
+            data = _names_file(f)
+            rows = data["names"] = data["names"] if isinstance(data.get("names"), dict) else {}
+            fold = lambda s: " ".join(str(s or "").split()).casefold()  # noqa: E731
+            others = [r.get("name") for q, r in rows.items() if q != pid and isinstance(r, dict)]
+            others += [o.get("name") for o in people if isinstance(o, dict) and str(o.get("person_id")) != pid]
+            if name and fold(name) in {fold(o) for o in others if o}:
+                raise ValueError(f"{name!r} is already another person's name: give this one a different name")
+            if name:
+                rows[pid] = {"name": name, "at": stamp, "reviewer": reviewer}
+            else:
+                rows.pop(pid, None)
+            _atomic_json(f, data)
+            with f.with_name("names.log").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": stamp, "person_id": pid, "name": name, "reviewer": reviewer},
+                                    ensure_ascii=False) + "\n")
+        return {"name": name, "label": person_label(key, name or str(p.get("name") or ""))}
+
+    def fix_set_name(self, body) -> dict:
+        """A name typed on a batch page, by ``refs.json``'s numbering: refused when a rebuild changed it since the page
+        loaded (``built_at``), so a number never points at another person."""
+        f = self.root / "refs.json"
+        rj = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+        if not isinstance(body, dict) or body.get("built_at") != rj.get("built_at"):
+            raise ValueError("the reference pictures changed since this page loaded: reload it")
+        return self.set_name(rj.get("people") or [], body)
+
     # the correction list's batch review (corrections.py reads and writes; imported late: it imports this module)
     def fix_people(self) -> list[dict]:
         from .corrections import review_people
@@ -475,34 +631,42 @@ class Store:
         return self.fetch(url) if isinstance(url, str) and url.startswith(IMAGE_PREFIX) else None
 
 
-def page_data(fz: dict, removed: dict | None = None) -> dict:
+def _name_of(p: dict, names: dict | None) -> str:
+    """A person's name: the one typed on the page (:func:`load_names`), else the alias file's, else ''."""
+    return (names or {}).get(str(p.get("person_id"))) or str(p.get("name") or "")
+
+
+def page_data(fz: dict, removed: dict | None = None, names: dict | None = None) -> dict:
     """What the reviewer's page receives: labels, names and picture counts. No machine output, no links.
     Only people with reference pictures are offered: one nobody can recognise is no use as a choice, and a
     person without a single labeled picture has no references, so the machine cannot name them either.
     ``ref`` keeps the person's place in ``frozen.json`` for ``/ref/<night>/<ref>/<j>``. ``removed``
-    (:func:`load_removed`) hides pictures, never a person: the choices and their keys stay as the night was drawn."""
-    people = [{"key": p["key"], "name": p.get("name", ""), "photos": len(p["photos"]), "ref": i,
-               "unconf": unconfirmed_photos(p), "removed": removed_photos(p, removed or {})}
+    (:func:`load_removed`) hides pictures, never a person: the choices and their keys stay as the night was drawn.
+    ``names`` (:func:`load_names`) are today's, also on a night drawn before they were typed."""
+    people = [{"key": p["key"], "name": _name_of(p, names), "label": person_label(p["key"], _name_of(p, names)),
+               "photos": len(p["photos"]), "ref": i, "unconf": unconfirmed_photos(p),
+               "removed": removed_photos(p, removed or {})}
               for i, p in enumerate(fz["people"]) if p["photos"]]
     return {"day": fz["day"], "n": len(fz["items"]), "people": people}
 
 
-def _label(people: list[dict], pid: str) -> str:
+def _label(people: list[dict], pid: str, names: dict | None = None) -> str:
     p = next((p for p in people if str(p.get("person_id")) == pid), None)
-    return p["key"] + (f" · {p['name']}" if p.get("name") else "") if p else "person …" + pid[-6:]
+    return person_label(p["key"], _name_of(p, names)) if p else "person …" + pid[-6:]
 
 
 def fix_page_data(store: Store, machine: str) -> dict:
     """What a batch page receives: whom the machine named (its label and reference pictures), the other people
     one can answer with, and up to ``BATCH`` of its open pictures by id. No links, scores or board names."""
     from .corrections import BATCH
-    people, removed = store.fix_people(), store.removed()
-    offered = [{"key": p["key"], "name": p.get("name", ""), "photos": len(p["photos"]), "ref": i,
-                "unconf": unconfirmed_photos(p), "removed": removed_photos(p, removed)}
+    people, removed, names = store.fix_people(), store.removed(), store.names()
+    offered = [{"key": p["key"], "name": _name_of(p, names), "label": person_label(p["key"], _name_of(p, names)),
+                "photos": len(p["photos"]), "ref": i, "unconf": unconfirmed_photos(p),
+                "removed": removed_photos(p, removed)}
                for i, p in enumerate(people) if p.get("photos")]
     me = next((o for o in offered if str(people[o["ref"]]["person_id"]) == machine), None)
     todo = store.fix_todo().get(machine, [])
-    return {"machine": machine, "label": _label(people, machine), "me": me,
+    return {"machine": machine, "label": _label(people, machine, names), "me": me,
             "people": [o for o in offered if o is not me], "items": [i["sighting_id"] for i in todo[:BATCH]],
             "left": len(todo), "batch": BATCH, "built_at": store.refs_built_at()}
 
@@ -569,7 +733,7 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                 if len(parts) == 3 and parts[2] == "marks":
                     return self._json(200, store.marks(parts[1]))
                 if len(parts) == 2:
-                    return self._send(200, night_html(parts[1], page_data(fz, store.removed())).encode(),
+                    return self._send(200, night_html(parts[1], page_data(fz, store.removed(), store.names())).encode(),
                                       "text/html; charset=utf-8")
             if parts[0] == "fix" and len(parts) == 1:
                 return self._send(200, fix_index_html(store).encode(), "text/html; charset=utf-8")
@@ -626,6 +790,13 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                     return self._send(404, b"no such night", "text/plain")
                 return self._change(lambda body: {"removed": store.set_removed(
                     fz["people"], str(fz.get("facility_id") or ""), body)})
+            if parts == ["fix", "name"]:  # a name typed on a batch page, or cleared
+                return self._change(store.fix_set_name)
+            if len(parts) == 3 and parts[0] == "n" and parts[2] == "name":  # the same on a night's page
+                fz = store.frozen(parts[1])
+                if fz is None:
+                    return self._send(404, b"no such night", "text/plain")
+                return self._change(lambda body: store.set_name(fz["people"], body))
             if len(parts) != 3 or parts[0] != "n" or parts[2] != "marks":
                 return self._send(404, b"not found", "text/plain")
             fz = store.frozen(parts[1])
@@ -667,7 +838,8 @@ img.unconf{outline:3px solid var(--warn);outline-offset:1px}.unconf-note{color:v
 </style>"""
 
 # The enlarged view, shared by every page; it must come before a page's own script, which calls it. A page's script
-# must not declare NOTE, Z, zoom, unzoom, refRow or zoomRef again (one global scope: a second const is an error).
+# must not declare NOTE, Z, zoom, unzoom, refRow, zoomRef, nameBox or nameButton again (one global scope: a second
+# const is an error).
 _ZOOM = """<style>
 .zoom{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.9);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:8px;cursor:zoom-out}
 .zoom[hidden]{display:none}
@@ -678,6 +850,7 @@ _ZOOM = """<style>
 img.zoomable,.ref img,.refs img,#pic,.panel button img{cursor:zoom-in}
 img.removed{opacity:.35;outline:3px dashed var(--bad);outline-offset:1px}
 .linkish{background:none;border:0;color:var(--accent);cursor:pointer;font-size:12px;padding:0 4px;white-space:nowrap}
+.namebox{display:inline-flex;gap:4px;align-items:center}.namebox input{width:10em;font-size:14px}
 </style>
 <div class="zoom" id="zoom" hidden><img id="zimg" alt="enlarged picture"><div class="zbar"><span id="zcap"></span>
 <span id="zact"></span><button id="zclose">Close (Esc)</button></div></div>
@@ -717,7 +890,8 @@ function refRow(row, p, src, shown, toggle, onPick){ const gone = p.removed || [
 function zoomRef(p, j, src, label, post, redraw){ const out = (p.removed || []).includes(j);
   const box = document.createElement("span"), b = document.createElement("button"), msg = document.createElement("span");
   msg.className = "zerr";
-  b.textContent = out ? "Put it back as " + p.key + "'s reference" : "Not " + p.key + ": remove it from the references";
+  const who = p.label || p.key;
+  b.textContent = out ? "Put it back as " + who + "'s reference" : "Not " + who + ": remove it from the references";
   b.onclick = async () => { b.disabled = true;
     try { const r = await post({ref: p.ref, j: j, removed: !out}); if (!r.ok) throw new Error(await r.text());
       p.removed = (await r.json()).removed; redraw(); zoomRef(p, j, src, label, post, redraw); }
@@ -725,6 +899,22 @@ function zoomRef(p, j, src, label, post, redraw){ const out = (p.removed || []).
   box.append(b, " ", msg);
   zoom(src(j), label + " · reference " + (j + 1) + " of " + p.photos + ((p.unconf || []).includes(j) ? " · " + NOTE : "")
     + (out ? " · removed: not this person" : ""), box); }
+// An inline name box after ``anchor``: the person's name typed once, kept on the box (names.json) and shown on every
+// page. save(name) -> a fetch promise answering {name, label}; done(answer) repaints the page.
+function nameBox(anchor, p, save, done){ if (anchor.parentNode.querySelector(".namebox")) return;
+  const box = document.createElement("span"); box.className = "namebox";
+  const inp = document.createElement("input"); inp.maxLength = 40; inp.value = p.name || ""; inp.placeholder = "name";
+  const ok = document.createElement("button"), no = document.createElement("button"), msg = document.createElement("span");
+  ok.textContent = "Save"; no.textContent = "Cancel"; msg.className = "zerr";
+  const go = async () => { ok.disabled = true;
+    try { const r = await save(inp.value); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+      done(await r.json()); }
+    catch (e) { ok.disabled = false; msg.textContent = "Not saved: " + e.message; } };
+  ok.onclick = ev => { ev.stopPropagation(); go(); }; no.onclick = ev => { ev.stopPropagation(); box.remove(); };
+  inp.onkeydown = ev => { if (ev.key === "Enter") go(); if (ev.key === "Escape") box.remove(); };
+  box.append(inp, ok, no, msg); anchor.after(box); inp.focus(); }
+function nameButton(onClick){ const b = document.createElement("button"); b.className = "linkish"; b.textContent = "✎ name";
+  b.title = "type this person's name: every page shows it"; b.onclick = ev => { ev.stopPropagation(); onClick(b); }; return b; }
 </script>"""
 
 
@@ -735,10 +925,13 @@ def _pct(x):
 def index_html(store: Store) -> str:
     e = html.escape
     rows, tot_via, tot_person, wrong_rows = [], defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0]), []
-    names = {}
+    typed = store.names()
+    names = {}  # person_id -> label
+    answer_label: dict[tuple[str, str], str] = {}  # (night, key) -> the label of the person that answer names
     for night in store.nights():
         fz, mk = store.frozen(night), store.marks(night)
-        names.update({p["person_id"]: (p["key"] + (f" ({p['name']})" if p.get("name") else "")) for p in fz["people"]})
+        names.update({p["person_id"]: person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
+        answer_label.update({(night, p["key"]): person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         done = bool(mk.get("submitted"))
         sc = score_night(fz, mk) if done else None
         state = "done" if done else (f"{len(mk.get('answers') or {})} of {len(fz['items'])} answered" if mk.get("answers") else "not started")
@@ -768,13 +961,17 @@ def index_html(store: Store) -> str:
     head = "<tr><th>{}</th><th>right</th><th>wrong</th><th>share right</th><th>at least (97.5 %)</th></tr>"
     wrong_html = "".join(
         f"<tr><td>{e(day)}</td><td><img class=zoomable alt='{e(day)}' src='/img/{e(night)}/{x['i']}' style='height:120px'></td>"
-        f"<td>machine: {e(names.get(x['machine'], x['machine'][-6:]))}<br>answer: {e(x['answer'])}</td>"
+        f"<td>machine: {e(names.get(x['machine'], x['machine'][-6:]))}<br>answer: "
+        f"{e(answer_label.get((night, x['answer']), x['answer']))}</td>"
         f"<td class=muted>{e(x['via'])} face {e(str(x['face_sim']))} body {e(str(x['body_sim']))}</td></tr>"
         for night, day, x in wrong_rows) or "<tr><td class=muted>none</td></tr>"
     left = sum(len(v) for v in store.fix_todo().values())
     gone = sum(len(v) for v in store.removed().values())
     gone_html = (f"<p class=muted>{gone} reference picture(s) removed as not showing their person. Open a night to "
                  f"see them or put them back.</p>") if gone else ""
+    names_err = store.names_error()
+    if names_err:  # the pages show keys instead; never a silent loss of the names
+        gone_html += f"<p class=bad>{e(names_err)}. Names are not shown until it is fixed.</p>"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Nightly name check</title>{_STYLE}</head>
 <body><main>{_ZOOM}<h2>Nightly name check</h2>
@@ -824,22 +1021,29 @@ let marks = {answers:{}, seen:[], failed:[], submitted:false, reviewer:""}, load
 const seen = new Set(), failed = new Set();
 const $ = id => document.getElementById(id);
 $("title").textContent = "Night " + D.day;
-const choices = D.people.map((p, i) => ({v: p.key, label: (i + 1) + ". " + p.key + (p.name ? " · " + p.name : "")}))
-  .concat([{v: "other", label: "o. Stranger or someone else"}, {v: "cant_tell", label: "x. Can't tell"}]);
 const shownRemoved = new Set();  // people whose removed reference pictures are shown
 const refSrc = p => j => "/ref/" + NIGHT + "/" + p.ref + "/" + j;
-const postRef = change => fetch("/n/" + NIGHT + "/refs", {method: "POST", headers: {"Content-Type": "application/json", "X-Review": "1"},
+const post = what => change => fetch("/n/" + NIGHT + "/" + what, {method: "POST",
+  headers: {"Content-Type": "application/json", "X-Review": "1"},
   body: JSON.stringify(Object.assign({reviewer: $("reviewer").value}, change))});
+const postRef = post("refs"), postName = post("name");
+const named = p => a => { p.name = a.name; p.label = a.label; drawRefs(); drawChoices(); };
 function drawRefs(){ $("refs").replaceChildren();
   D.people.forEach((p, i) => { const row = document.createElement("div"); row.className = "ref";
-    const b = document.createElement("b"); b.textContent = (i + 1) + ". " + p.key + (p.name ? " · " + p.name : ""); row.appendChild(b);
+    const b = document.createElement("b"); b.textContent = (i + 1) + ". " + p.label; row.appendChild(b);
+    row.appendChild(nameButton(btn => nameBox(btn, p, name => postName({ref: p.ref, name: name}), named(p))));
     refRow(row, p, refSrc(p), shownRemoved.has(i), on => { if (on) shownRemoved.add(i); else shownRemoved.delete(i); drawRefs(); },
       j => zoomRef(p, j, refSrc(p), b.textContent, postRef, drawRefs));
     $("refs").appendChild(row); }); }
 drawRefs();
 $("pic").onclick = () => { if (seen.has(cur)) zoom($("pic").src, "Picture " + (cur + 1) + " of " + D.n); };
-choices.forEach(c => { const b = document.createElement("button"); b.textContent = c.label; b.dataset.v = c.v;
-  b.onclick = () => { b.blur(); answer(c.v); }; $("choices").appendChild(b); });  // blur: Enter must not repeat it
+function drawChoices(){ $("choices").replaceChildren();
+  D.people.map((p, i) => ({v: p.key, label: (i + 1) + ". " + p.label}))
+    .concat([{v: "other", label: "o. Stranger or someone else"}, {v: "cant_tell", label: "x. Can't tell"}])
+    .forEach(c => { const b = document.createElement("button"); b.textContent = c.label; b.dataset.v = c.v;
+      b.classList.toggle("on", marks.answers[String(cur)] === c.v);
+      b.onclick = () => { b.blur(); answer(c.v); }; $("choices").appendChild(b); }); }  // blur: Enter must not repeat it
+drawChoices();
 function status(t, bad){ $("status").textContent = t; $("status").className = bad ? "bad" : "muted"; }
 function progress(){ $("progress").textContent = "Picture " + (cur + 1) + " of " + D.n + " · " + Object.keys(marks.answers).length + " answered"; }
 function show(){ const pic = $("pic"), i = cur;  // i: a late load of an earlier picture must not mark this one
@@ -881,10 +1085,10 @@ show();
 def fix_index_html(store: Store) -> str:
     from .corrections import BATCH, list_summary
     e = html.escape
-    people = store.fix_people()
+    people, typed = store.fix_people(), store.names()
     todo = sorted(store.fix_todo().items(), key=lambda kv: (-len(kv[1]), kv[0]))
     sm = list_summary(store.root)
-    rows = "".join(f"<tr><td>{e(_label(people, pid))}</td><td>{len(v)}</td><td>{-(-len(v) // BATCH)}</td>"
+    rows = "".join(f"<tr><td>{e(_label(people, pid, typed))}</td><td>{len(v)}</td><td>{-(-len(v) // BATCH)}</td>"
                    f"<td><a href='/fix/p/{e(pid)}'>review the next {min(BATCH, len(v))}</a></td></tr>" for pid, v in todo)
     closed = " · ".join(f"{e(k)} {n}" for k, n in sm["closed"].items()) or "none yet"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -942,14 +1146,17 @@ const D = __DATA__;
 const $ = id => document.getElementById(id);
 const marks = {}, seen = new Set(), loaded = new Set(), vis = new Set(), timers = {};
 let open = null, saving = false, meShown = false;
-const label = p => p.key + (p.name ? " · " + p.name : "");
-$("title").textContent = D.label;
-$("who").textContent = D.label;
+const label = p => p.label || p.key;
+function drawWho(){ $("title").textContent = D.label; $("who").textContent = D.label;
+  document.querySelectorAll(".tile").forEach(caption); }
 $("left").textContent = D.left + " to review for this person";
 function status(t, bad){ $("status").textContent = t; $("status").className = bad ? "bad" : "muted"; }
 const fixSrc = p => j => "/fixref/" + p.ref + "/" + j;
-const postRef = change => fetch("/fix/refs", {method: "POST", headers: {"Content-Type": "application/json", "X-Review": "1"},
+const post = what => change => fetch("/fix/" + what, {method: "POST", headers: {"Content-Type": "application/json", "X-Review": "1"},
   body: JSON.stringify(Object.assign({reviewer: $("reviewer").value, built_at: D.built_at}, change))});
+const postRef = post("refs"), postName = post("name");
+if (D.me) $("who").after(nameButton(btn => nameBox(btn, D.me, name => postName({ref: D.me.ref, name: name}),
+  a => { D.me.name = a.name; D.me.label = D.label = a.label; drawWho(); btn.parentNode.querySelector(".namebox").remove(); })));
 const zoomPerson = (p, j) => zoomRef(p, j, fixSrc(p), label(p), postRef, () => { drawMe(); if (open) pick(open); });
 function drawMe(){ $("refs").replaceChildren();
   if (D.me) refRow($("refs"), D.me, fixSrc(D.me), meShown, on => { meShown = on; drawMe(); }, j => zoomPerson(D.me, j));
@@ -1008,5 +1215,6 @@ try { $("reviewer").value = localStorage.getItem("reviewer") || ""; } catch (e) 
 window.addEventListener("beforeunload", ev => { if (Object.keys(marks).length && !saving) { ev.preventDefault(); ev.returnValue = ""; } });
 if (!D.items.length) { const m = document.createElement("p"); m.className = "muted"; m.textContent = "Nothing left to review for this person.";
   $("grid").appendChild(m); $("foot").hidden = true; }
+drawWho();
 update();
 </script></main></body></html>"""
