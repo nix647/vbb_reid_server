@@ -13,6 +13,9 @@ The review unit is one board's day, ``<facility>_<day>_<did>``:
   included, in ``<root>/act/<facility>_<day>_<did>/frozen.json`` (read-only). A board is drawn once its footage is up (a
   recording holds the start of its last activity of the day) or once the day is a week old; until then nothing is written
   for it. A unit that exists is never drawn again, and a day whose boards are all frozen costs no backend call.
+- ``follow`` (``follow-build``, #80) may add ``follow.json`` beside ``frozen.json``: blue boxes where SAM 3 followed the
+  person across the gaps between two red boxes. The page draws them only when they were written before the unit's page
+  was first opened (``act_opened.json``, written on that first visit) and before its first answer.
 - ``ActStore`` and the page helpers: what ``verify-serve`` serves under ``/act``. The browser receives only a clip's address
   on this server (``/act/<unit>/video/<i>``, which streams that item's footage and nothing else), its start and end, the
   boxes and the frame size; no link to the picture site, and not the system's kind, the person or the expected answer,
@@ -54,7 +57,7 @@ KIND_OPTIONS: list[tuple[str, str]] = [
     ("soothing", "安抚"),
     ("nearby", "只是在宝宝身边"),
     ("not_with_baby", "没有和宝宝在一起"),
-    ("wrong_person", "红框没有一直框住同一个人（空框、跟丢、跳到别人身上）"),
+    ("wrong_person", "框没有一直框住同一个人（红框或蓝框：空框、跟丢、跳到别人身上）"),
     ("cant_tell", "看不清"),
 ]
 OPTION_KEYS = [k for k, _ in KIND_OPTIONS]
@@ -67,6 +70,9 @@ MARGIN_S = 5            # footage kept before an activity's start and after its 
 MIN_PER_KIND = 3        # per board, up to this many of each answer group are drawn (while there is room) before the rest is filled
 MIN_BOX_GAP_S = 0.2     # at most 5 boxes per second of footage
 BOX_NEAR_S = 0.5        # the page draws the nearest box within this many seconds of the video time
+BLUE_NEAR_S = 0.3       # the blue box: the nearest moment the follower was fed (0.2 s apart), and only that one's box
+FOLLOW_FILE, FOLLOW_FORMAT = "follow.json", "act_follow 1"   # the blue boxes beside frozen.json (``follow``)
+OPENED_FILE = "act_opened.json"   # when the unit's page was first served: blue boxes written later are never shown
 
 UNIT_RE = re.compile(r"^\d+_\d{4}-\d{2}-\d{2}_\d+$")  # <facility>_<day>_<did>
 _DID_RE = re.compile(r"\d{1,12}")
@@ -167,15 +173,19 @@ def _read_tracks(raw: bytes) -> dict:
             "h": header.get("frame_h") if _num(header.get("frame_h")) else None, "frames": frames}
 
 
-def _boxes(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_open: bool = False) -> list[list]:
-    """``[video_t, x1, y1, x2, y2]`` for the frames in [lo, hi] (board time; ``lo`` excluded with ``lo_open``) that show one of
-    the activity's tracks, at most 5 a second of VIDEO time. ``seen``: track id -> the time the activity says that track was
-    seen. When two of them are in one frame, the box goes to the track seen latest at or before the frame's time (the earliest,
-    if none had been seen yet). ``video_t`` is the frame's exact video time (``t``) when the board gave one, else ``ts``
-    minus the recording's start. Frames reach the tracker in bursts, so ``ts`` is no guide to spacing in the video."""
-    out: list[list] = []
+def _picks(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_open: bool = False,
+           thin: bool = True) -> list[tuple]:
+    """``(video_t, frame index, track id, box, measured)`` for the frames in [lo, hi] (board time; ``lo`` excluded with
+    ``lo_open``) that show one of the activity's tracks; with ``thin``, at most 5 a second of VIDEO time (the red boxes the
+    page draws). ``seen``: track id -> the time the activity says that track was seen. When two of them are in one frame, the
+    box goes to the track seen latest at or before the frame's time (the earliest, if none had been seen yet). ``video_t`` is
+    the frame's exact video time (``t``) when the board gave one, else ``ts`` minus the recording's start. Frames reach the
+    tracker in bursts, so ``ts`` is no guide to spacing in the video. The frame index counts ``tracks["frames"]``;
+    ``measured`` is False where the tracker only predicted the box (``missed`` over 0). The blue boxes (``follow``) start
+    from these picks, so the page and the follower share this one rule."""
+    out: list[tuple] = []
     last_ms = None
-    for f in tracks["frames"]:
+    for idx, f in enumerate(tracks["frames"]):
         ts = f["ts"]
         if ts < lo or ts > hi or (lo_open and ts == lo):
             continue
@@ -186,12 +196,39 @@ def _boxes(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_
             continue
         vt = f["t"] if _num(f.get("t")) else ts - rec_start
         ms = round(vt * 1000)
-        if last_ms is not None and ms - last_ms < MIN_BOX_GAP_S * 1000:
+        if thin and last_ms is not None and ms - last_ms < MIN_BOX_GAP_S * 1000:
             continue
         before = [c for c in cands if c[0] <= ts]
         mine = (max(before, key=lambda c: (c[0], -c[1])) if before else min(cands, key=lambda c: (c[0], c[1])))[2]
         last_ms = ms
-        out.append([round(vt, 3), *mine["box"]])
+        out.append((vt, idx, mine["track_id"], mine["box"], not (_num(mine.get("missed")) and mine["missed"] > 0)))
+    return out
+
+
+def _boxes(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_open: bool = False) -> list[list]:
+    """``[video_t, x1, y1, x2, y2]``: the red boxes the page draws (``_picks``, thinned), the time to the millisecond."""
+    return [[round(vt, 3), *box] for vt, _, _, box, _ in _picks(tracks, rec_start, seen, lo, hi, lo_open)]
+
+
+def _seen(a: dict) -> dict[int, float]:
+    """Track id -> the earliest time the activity says that track was seen."""
+    seen: dict[int, float] = {}
+    for t in a.get("tracks") or []:
+        if isinstance(t, (list, tuple)) and len(t) >= 2 and type(t[0]) is int and _num(t[1]):
+            seen[t[0]] = min(seen.get(t[0], t[1]), t[1])
+    return seen
+
+
+def _spans(a: dict, chain: list) -> list[tuple]:
+    """``(recording, lo, hi, lo_open)`` per recording of an activity's chain: board time from ``MARGIN_S`` before its start
+    to ``MARGIN_S`` after its last second, each part carrying on where the last one stopped (that moment belongs to the
+    earlier part)."""
+    out, prev_hi = [], None
+    for rec in chain:
+        hi = min(a["last"] + MARGIN_S, rec["end"])
+        lo = a["start"] - MARGIN_S if prev_hi is None else prev_hi
+        out.append((rec, lo, hi, prev_hi is not None))
+        prev_hi = hi
     return out
 
 
@@ -419,20 +456,14 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
         picks = _sample(cands, n_per_board, random.Random(f"act:{seed}:{facility_id}:{day}:{did}"))
         items, picked = [], defaultdict(int)
         for idx, a in enumerate(picks):
-            seen: dict[int, float] = {}
-            for t in a.get("tracks") or []:
-                if isinstance(t, (list, tuple)) and len(t) >= 2 and type(t[0]) is int and _num(t[1]):
-                    seen[t[0]] = min(seen.get(t[0], t[1]), t[1])
-            parts, prev_hi = [], None
-            for j, rec in enumerate(a["_chain"]):
+            seen = _seen(a)
+            parts = []
+            for rec, lo, hi, lo_open in _spans(a, a["_chain"]):
                 tr = tracks_for(did, rec)
-                hi = min(a["last"] + MARGIN_S, rec["end"])
-                lo = a["start"] - MARGIN_S if prev_hi is None else prev_hi  # each part carries on where the last one stopped
-                boxes = _boxes(tr, rec["start"], seen, lo, hi, lo_open=prev_hi is not None) if tr else []
+                boxes = _boxes(tr, rec["start"], seen, lo, hi, lo_open=lo_open) if tr else []
                 parts.append({"video_url": rec["url"], "clip_from": round(max(0, lo - rec["start"]), 3),
                               "clip_to": round(hi - rec["start"], 3), "boxes": boxes,
                               "frame_w": tr["w"] if tr else None, "frame_h": tr["h"] if tr else None, "no_box": not boxes})
-                prev_hi = hi
             row = {k: v for k, v in a.items() if k not in ("_chain", "_cut")}
             items.append({"i": idx, "did": did, "kind": a["kind"], "expected": expected_answer(a["kind"]), "activity": row,
                           "truncated": a["_cut"], **parts[0], "parts": parts})
@@ -440,8 +471,10 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
         counts["picked"] = dict(sorted(picked.items()))
         counts["drawn"] = len(items)
         counts["no_box"] = sum(1 for it in items if all(p["no_box"] for p in it["parts"]))
+        # first_visit_noted: drawn by the code whose page notes a unit's first visit (act_opened.json). A unit drawn before
+        # that may have been opened unnoted, so ``follow`` never gives it blue boxes (they could appear halfway through it).
         data = {"facility_id": str(facility_id), "day": day, "did": did, "drawn_at": int(now),
-                "n_per_board": n_per_board, "seed": seed, "counts": counts, "items": items}
+                "n_per_board": n_per_board, "seed": seed, "first_visit_noted": True, "counts": counts, "items": items}
         unit = frozen_path(did).parent
         unit.mkdir(parents=True, exist_ok=True)
         _atomic_json(frozen_path(did), data)  # written, synced and renamed: a power cut leaves the old file or the whole new one
@@ -605,6 +638,68 @@ class ActStore:
                         "reviewer": str(m.get("reviewer") or ""), "updated_at": m.get("updated_at")}
         return {"answers": {}, "done": False, "reviewer": "", "updated_at": None}
 
+    def first_answer_at(self, night: str):
+        """When the unit's first answer (or its done mark) was saved, from ``act_marks.log``; None when nobody has answered.
+        A unit with answers whose log cannot be read counts as answered from the start (0)."""
+        unit = self.root / night
+        log = unit / "act_marks.log"
+        if not log.exists():
+            return 0 if (unit / "act_marks.json").exists() else None
+        first = None
+        try:
+            for line in log.read_text(encoding="utf-8").splitlines():
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(o, dict) and _num(o.get("at")):
+                    first = o["at"] if first is None else min(first, o["at"])
+        except OSError:
+            return 0
+        return 0 if first is None else first
+
+    def mark_opened(self, night: str) -> None:
+        """Note when the unit's page is first served (once; a later visit changes nothing)."""
+        f = self.root / night / OPENED_FILE
+        if not UNIT_RE.match(night) or f.exists():
+            return
+        try:
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError:   # another request wrote it first, or the folder cannot be written
+            return
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"at": int(time.time())}, fh)
+
+    def opened_at(self, night: str):
+        """When the unit's page was first served; None when never; 0 when the note cannot be read (taken as long ago)."""
+        f = self.root / night / OPENED_FILE
+        if not f.exists():
+            return None
+        try:
+            at = json.loads(f.read_text(encoding="utf-8")).get("at")
+        except (OSError, ValueError, AttributeError):
+            return 0
+        return at if _num(at) else 0
+
+    def blue(self, night: str) -> dict | None:
+        """The unit's blue boxes (``follow.json``): ``{item: {part: entries}}`` when the page shows them, that is when they
+        were written before the unit's page was first opened and before its first answer, so no reviewer sees boxes appear
+        halfway through a unit. None otherwise, or when there is no readable file."""
+        if not UNIT_RE.match(night):
+            return None
+        f = self.root / night / FOLLOW_FILE
+        try:
+            data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+        except (OSError, ValueError):
+            return None
+        if not (isinstance(data, dict) and data.get("format") == FOLLOW_FORMAT and isinstance(data.get("items"), dict)
+                and _num(data.get("written_at"))):
+            return None
+        for first in (self.opened_at(night), self.first_answer_at(night)):
+            if first is not None and not data["written_at"] < first:
+                return None
+        return data["items"]
+
     def save(self, night: str, frozen: dict, body) -> dict:
         """One answer (``i`` and ``answer``) and/or ``done: true``. A later answer for the same clip replaces the earlier
         one in ``act_marks.json``; ``act_marks.log`` keeps every one. Once the unit is done it takes no more answers: the
@@ -646,15 +741,33 @@ class ActStore:
 
 
 # ---------------------------------------------------------------------------------- the pages --
-def page_data(night: str, fz: dict, done: bool = False) -> dict:
+def _blue_entries(blue, i, j) -> list:
+    """Clip i, part j's blue entries: ``[t]`` (a moment fed, nothing drawn) or ``[t, x1, y1, x2, y2]``; anything else is
+    left out."""
+    rows = blue.get(str(i)) if isinstance(blue, dict) else None
+    rows = rows.get(str(j)) if isinstance(rows, dict) else None
+    return [e for e in rows if isinstance(e, list) and len(e) in (1, 5) and all(_num(x) for x in e)] \
+        if isinstance(rows, list) else []
+
+
+def has_blue(blue) -> bool:
+    """Whether any blue box at all would be drawn from these entries (a file whose boxes were all refused draws none)."""
+    return isinstance(blue, dict) and any(len(e) == 5 for i, parts in blue.items() if isinstance(parts, dict)
+                                          for j in parts for e in _blue_entries(blue, i, j))
+
+
+def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None) -> dict:
     """What the reviewer's browser receives: for each clip its parts (a clip over a recording's end goes on in the next one), each
-    with its address on this server, start and end, boxes and frame size; and the choices. Never a link to the picture site, the
-    system's name for the activity, the person, the actions, whether the clip was cut, or the expected answer."""
+    with its address on this server, start and end, red boxes, blue entries (``ActStore.blue``) and frame size; and the choices.
+    Never a link to the picture site, the system's name for the activity, the person, the actions, whether the clip was cut, or
+    the expected answer."""
     items = [{"i": it["i"], "parts": [
         {"video": f"/act/{night}/video/{it['i']}/{j}", "clip_from": p["clip_from"], "clip_to": p["clip_to"], "boxes": p["boxes"],
-         "frame_w": p.get("frame_w"), "frame_h": p.get("frame_h"), "no_box": bool(p.get("no_box"))}
+         "blue": _blue_entries(blue, it["i"], j), "frame_w": p.get("frame_w"), "frame_h": p.get("frame_h"),
+         "no_box": bool(p.get("no_box"))}
         for j, p in enumerate(it["parts"])]} for it in fz["items"]]
-    return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done),
+    has_blue = any(len(e) == 5 for it in items for p in it["parts"] for e in p["blue"])
+    return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done), "has_blue": has_blue,
             "options": [list(o) for o in KIND_OPTIONS], "items": items}
 
 
@@ -743,7 +856,7 @@ unit takes no more answers.</p>
 </main></body></html>"""
 
 
-def results_html(night: str, fz: dict, mk: dict) -> str:
+def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> str:
     e = html.escape
     t = tally(fz, mk)
     body = "".join(f"<tr><td>{e(k)}</td><td>{r['agree']}</td><td>{r['scored']}</td>"
@@ -759,6 +872,7 @@ def results_html(night: str, fz: dict, mk: dict) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
 <body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
 <p><b>{e(t['overall']['text'])}</b></p>
+<p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
 <h3>What became of the day</h3>
 <table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
 <h3>By answer group</h3>
@@ -787,6 +901,7 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
 .bar button{padding:5px 12px;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}
 .bar button.on{outline:2px solid var(--accent)}
+.blue{color:#3b82f6;font-weight:600}.red{color:#ef4444;font-weight:600}
 #status.bad{color:var(--bad)}
 </style></head><body><main>
 <div class="bar"><a href="/act">← all units</a><b id="title"></b><span id="progress"></span>
@@ -794,6 +909,8 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <p class="muted">Watch the clip: a red box is drawn around one person. What is that person doing?
 If the box stays on one person, answer by what THAT person is doing, even if someone else is doing the care.
 If the box is empty, loses the person or jumps to someone else, use the answer about the box. Keys: 1–9 and 0 pick an answer, ← → move, space replays.</p>
+<p class="muted" id="bluenote" hidden>Where the board lost the person between two <span class="red">red boxes</span>, a
+<span class="blue">blue box</span> may carry on: a computer followed the same person there. Read the red and the blue box as one box.</p>
 <p class="muted" id="donenote" hidden>This unit is marked done: its answers can no longer be changed.</p>
 <div class="stage"><video id="v" muted playsinline preload="auto"></video><canvas id="c"></canvas></div>
 <div class="bar"><button id="replay">↻ Replay</button><button id="toggle">Pause</button><span class="muted">Speed</span>
@@ -812,7 +929,8 @@ $("title").textContent = "Activity check " + D.day;
 function status(t, bad){ $("status").textContent = t; $("status").className = bad ? "bad" : "muted"; }
 function item(){ return D.items[cur]; }
 function P(){ return item().parts[part]; }  // a clip over a recording's end goes on in the next one: its parts, in order
-D.items.forEach(it => it.parts.forEach(p => p.boxes.sort((a, b) => a[0] - b[0])));
+D.items.forEach(it => it.parts.forEach(p => { p.boxes.sort((a, b) => a[0] - b[0]); p.blue.sort((a, b) => a[0] - b[0]); }));
+if (D.has_blue) $("bluenote").hidden = false;
 D.options.forEach((o, k) => { const b = document.createElement("button"); b.textContent = (k < 9 ? k + 1 : 0) + ". " + o[1]; b.dataset.v = o[0];
   b.onclick = () => { b.blur(); answer(o[0]); }; $("choices").appendChild(b); });
 [1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
@@ -834,21 +952,29 @@ $("replay").onclick = replay;
 $("toggle").onclick = () => { if (finished) replay();  // an ended clip starts again at the first part's clip start, never at 0:00 of a file
   else if (v.paused) { v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
   else { v.pause(); $("toggle").textContent = "Play"; } };
-function nearest(bs, t){ let lo = 0, hi = bs.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (bs[m][0] < t) lo = m + 1; else hi = m; }
+// the entry nearest t when within `within` seconds of it, else null; a blue entry with no box (a moment fed where nothing is
+// kept) is returned too, so that nothing is drawn there rather than a box from a neighbouring moment
+function nearest(bs, t, within){ if (!bs.length) return null; let lo = 0, hi = bs.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (bs[m][0] < t) lo = m + 1; else hi = m; }
   let best = bs[lo]; if (lo > 0 && Math.abs(bs[lo - 1][0] - t) < Math.abs(best[0] - t)) best = bs[lo - 1];
-  return Math.abs(best[0] - t) <= 0.5 ? best : null; }
-// The box is drawn where the picture is shown: the video keeps its shape inside its element, so scale from the frame the
+  return Math.abs(best[0] - t) <= within ? best : null; }
+// The boxes are drawn where the picture is shown: the video keeps its shape inside its element, so scale from the frame the
 // boxes were measured in to the displayed picture, plus the bars on either side.
 function draw(it){ const w = v.clientWidth, h = v.clientHeight;
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   ctx.clearRect(0, 0, w, h);
-  if (!it.boxes.length || !v.videoWidth) return;
-  const b = nearest(it.boxes, v.currentTime); if (!b) return;
+  if (!v.videoWidth) return;
+  const r = nearest(it.boxes, v.currentTime, """ + str(BOX_NEAR_S) + """), b = nearest(it.blue, v.currentTime, """ + str(BLUE_NEAR_S) + """);
+  if (!r && !(b && b.length === 5)) return;
   const fw = it.frame_w || v.videoWidth, fh = it.frame_h || v.videoHeight, ar = v.videoWidth / v.videoHeight;
   let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
   const ox = (w - dw) / 2, oy = (h - dh) / 2, sx = dw / fw, sy = dh / fh;
-  ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 3;
-  ctx.strokeRect(ox + b[1] * sx, oy + b[2] * sy, (b[3] - b[1]) * sx, (b[4] - b[2]) * sy); }
+  // a dark edge under each box: a blue box on blue clothes, or a red one on red, still shows
+  const one = (x, color) => { const X = ox + x[1] * sx, Y = oy + x[2] * sy, bw = (x[3] - x[1]) * sx, bh = (x[4] - x[2]) * sy;
+    ctx.strokeStyle = "rgba(0,0,0,0.85)"; ctx.lineWidth = 7; ctx.strokeRect(X, Y, bw, bh);
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.strokeRect(X, Y, bw, bh); };
+  if (r) one(r, "#ef4444");
+  if (b && b.length === 5) one(b, "#3b82f6"); }
 function tick(){ const it = item();
   if (it && !switching && v.readyState > 0) { const p = P();
     if (!v.paused && v.currentTime >= p.clip_to) {
@@ -942,14 +1068,16 @@ def handle_get(h, A: ActStore, parts: list[str]) -> None:
             return h._send(404, b"no such clip", "text/plain")
         return serve_video(h, A, items[i]["parts"][j].get("video_url"))
     if len(parts) == 2:
-        return h._send(200, night_html(page_data(parts[1], fz, A.marks(parts[1])["done"])).encode(), "text/html; charset=utf-8")
+        A.mark_opened(parts[1])   # first: what is served now follows the same rule as every later visit
+        return h._send(200, night_html(page_data(parts[1], fz, A.marks(parts[1])["done"], A.blue(parts[1]))).encode(),
+                       "text/html; charset=utf-8")
     if parts[2] == "marks":
         return h._json(200, A.marks(parts[1]))
     if parts[2] == "results":
         mk = A.marks(parts[1])
         if not mk["done"]:
             return h._send(403, b"results are shown when the night is marked done", "text/plain")
-        return h._send(200, results_html(parts[1], fz, mk).encode(), "text/html; charset=utf-8")
+        return h._send(200, results_html(parts[1], fz, mk, has_blue(A.blue(parts[1]))).encode(), "text/html; charset=utf-8")
     return h._send(404, b"not found", "text/plain")
 
 

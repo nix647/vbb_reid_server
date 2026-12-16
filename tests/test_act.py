@@ -610,7 +610,8 @@ def test_the_reviewers_options_and_their_order():
 
 def test_the_box_did_not_stay_on_one_person_option_says_what_it_means():
     labels = dict(act.KIND_OPTIONS)
-    assert labels["wrong_person"] == "红框没有一直框住同一个人（空框、跟丢、跳到别人身上）"
+    # owner 2026-12-06 (plan #49): the answer covers the blue box too
+    assert labels["wrong_person"] == "框没有一直框住同一个人（红框或蓝框：空框、跟丢、跳到别人身上）"
 
 
 # -------------------------------------------------------------------------------------- tally --
@@ -832,11 +833,13 @@ def test_an_open_unit_serves_nothing_the_system_said(served):
                 continue  # the list's coverage table counts cut clips per unit; no clip is marked
             assert secret not in text, (path, secret)
     data = _data(next(t for p, t in seen if p == f"/act/{UNIT}"))
-    assert set(data) == {"night", "day", "n", "done", "options", "items"} and data["n"] == 3 and data["done"] is False
+    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "items"} and data["n"] == 3 and data["done"] is False
+    assert data["has_blue"] is False   # no follow.json in this unit
     for it in data["items"]:
         assert set(it) == {"i", "parts"} and len(it["parts"]) == 1
         for j, part in enumerate(it["parts"]):
-            assert set(part) == {"video", "clip_from", "clip_to", "boxes", "frame_w", "frame_h", "no_box"}
+            assert set(part) == {"video", "clip_from", "clip_to", "boxes", "blue", "frame_w", "frame_h", "no_box"}
+            assert part["blue"] == []
             assert part["video"] == f"/act/{UNIT}/video/{it['i']}/{j}"
 
 

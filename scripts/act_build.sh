@@ -8,12 +8,16 @@
 # Extra arguments go to `act-build` (the last --day wins), so
 #   scripts/act_build.sh --day 2026-11-27
 # draws one day by hand. On failure it appends a line to $ROOT/FAILED.
+# Then the blue boxes (#80, owner 2026-12-06, plan #49): `follow-build` has SAM 3 follow the person across the red box's gaps in
+# every unit of those days that nobody has opened or answered yet (a by-hand --day or --back goes to it too; other
+# extra arguments do not).
 set -u
 
 CODE="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="${VBB_RUN_VENV:-/home/dosomi/dev/ReID/.venv}"
 ROOT="${VBB_RUN_ROOT:-/vmdata/vbb_eval/vbb_run}"
 MAX_TIME="${VBB_ACT_MAX_TIME:-30m}"
+FOLLOW_MAX_TIME="${VBB_FOLLOW_MAX_TIME:-75m}"   # follow-build stops starting new work after 60 minutes by itself
 FACILITIES="${VBB_ACT_FACILITIES:-5}"
 BACK=(--back 7)              # the sweep: yesterday and the 7 days before it
 [ "$#" -gt 0 ] && BACK=()    # a day named by hand is just that day
@@ -47,6 +51,26 @@ for FACILITY in $FACILITIES; do
   frc=$?
   if [ "$frc" -ne 0 ]; then
     echo "$(date -Iseconds) act-build facility=$FACILITY rc=$frc log=$LOG" >> "$ROOT/FAILED"
+    rc=$frc
+  fi
+done
+# the days act-build was given: its --day (the last one wins, as there) and --back, in either spelling; nothing else
+FOLLOW_DAY=auto
+FOLLOW_BACK=(${BACK[@]+"${BACK[@]}"})
+prev=""
+for a in "$@"; do
+  case "$prev" in --day) FOLLOW_DAY="$a" ;; --back) FOLLOW_BACK=(--back "$a") ;; esac
+  case "$a" in --day=*) FOLLOW_DAY="${a#--day=}" ;; --back=*) FOLLOW_BACK=(--back "${a#--back=}") ;; esac
+  prev="$a"
+done
+FOLLOW_DAYS=(--day "$FOLLOW_DAY" ${FOLLOW_BACK[@]+"${FOLLOW_BACK[@]}"})
+for FACILITY in $FACILITIES; do
+  timeout --kill-after=2m "$FOLLOW_MAX_TIME" "$VENV/bin/vbb-reid-server" follow-build \
+    --backend "$BACKEND" --token-file "$TOKEN_FILE" --facility "$FACILITY" "${FOLLOW_DAYS[@]}" --tz Asia/Shanghai \
+    --root "$ROOT/verify" >> "$LOG" 2>&1
+  frc=$?
+  if [ "$frc" -ne 0 ]; then
+    echo "$(date -Iseconds) follow-build facility=$FACILITY rc=$frc log=$LOG" >> "$ROOT/FAILED"
     rc=$frc
   fi
 done

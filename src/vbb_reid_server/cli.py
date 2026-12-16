@@ -492,6 +492,45 @@ def cmd_act_build(args) -> None:
         raise SystemExit(f"[act-build] failed day(s): {', '.join(failed)}")
 
 
+def cmd_follow_build(args, make_follower=None, busy=None) -> None:
+    """``make_follower`` and ``busy`` (tests only) stand in for SAM 3 and the GPU check."""
+    import signal
+    from . import follow
+    from .api import BackendClient
+    try:
+        client = BackendClient(args.backend, _read_token(args.token_file))
+    except ValueError as e:  # the message never contains the token
+        raise SystemExit(str(e)) from None
+    days = _run_days(args)
+    if args.back:
+        from datetime import date, timedelta
+        if args.day != "auto":
+            raise SystemExit("--back goes with --day auto")
+        days = [(date.fromisoformat(days[0]) - timedelta(days=k)).isoformat() for k in range(args.back + 1)]
+    if make_follower is None:
+        def make_follower(scratch):
+            from .follow_trial import Sam3Follower
+            return Sam3Follower(args.weights, args.imgsz, True, scratch)
+    if busy is None:
+        def busy():
+            others = follow.gpu_others(args.busy_mib)
+            return others is None or others[0] > 0   # cannot tell = do not risk running beside another job
+
+    def on_term(*_):
+        raise follow.Stop()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):   # `timeout`, and a terminal that closed: the scratch folder is cleaned up
+        signal.signal(sig, on_term)
+    try:
+        follow.build(client, Path(args.root), int(args.facility), days, make_follower, scratch=Path(args.scratch),
+                     minutes=args.minutes, max_file_bytes=int(args.max_file_gb * 2 ** 30),
+                     max_total_bytes=args.max_total_gb * 2 ** 30, imgsz=args.imgsz, busy=busy)
+    except follow.Stop:
+        raise SystemExit("[follow-build] stopped by a signal; units not finished are tried again on the next run") from None
+    except Exception as e:  # never echo the token
+        raise SystemExit(f"[follow-build] FAILED: {client.redact(f'{e.__class__.__name__}: {e}')}") from None
+
+
 def cmd_corrections(args) -> None:
     from .corrections import update_list
     for day in _run_days(args):
@@ -835,6 +874,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--root", default=os.path.join(os.environ.get("VBB_RUN_ROOT", "/vmdata/vbb_eval/vbb_run"), "verify"),
                     help="verification root (the one verify-serve serves); the night goes to <root>/act/<facility>_<day>")
     sp.set_defaults(fn=cmd_act_build)
+
+    sp = sub.add_parser("follow-build", help="blue boxes for the activity check (#80): SAM 3 follows the person across the "
+                                             "red box's gaps in each unit not answered yet (every morning, after act-build)")
+    sp.add_argument("--backend", required=True, help="device backend base URL, e.g. https://host/api")
+    sp.add_argument("--token-file", required=True,
+                    help="file holding the worker token (mode 600); never pass the token on the command line")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--day", default="auto", help="auto (yesterday, facility time), YYYY-MM-DD, or A..B")
+    sp.add_argument("--tz", default="Asia/Shanghai", help="the facility's time zone")
+    sp.add_argument("--back", type=int, default=0, help="with --day auto: also the N days before yesterday")
+    sp.add_argument("--root", default=os.path.join(os.environ.get("VBB_RUN_ROOT", "/vmdata/vbb_eval/vbb_run"), "verify"),
+                    help="verification root (the one verify-serve serves)")
+    sp.add_argument("--minutes", type=float, default=60, help="no new unit or recording is begun after this long")
+    sp.add_argument("--max-total-gb", type=float, default=8.0, help="no recording is fetched once this much was downloaded")
+    sp.add_argument("--max-file-gb", type=float, default=4.0, help="a recording larger than this is left out")
+    sp.add_argument("--busy-mib", type=int, default=500, help="another program holding this much GPU memory is using it")
+    sp.add_argument("--weights", default="/home/dosomi/dev/ReID/models/sam3/sam3.pt")
+    sp.add_argument("--imgsz", type=int, default=1008, help="the follower's picture size (1008, as hand-checked)")
+    sp.add_argument("--scratch", default="/tmp/act_follow", help="where each recording is kept while it is followed")
+    sp.set_defaults(fn=cmd_follow_build)
 
     sp = sub.add_parser("corrections", help="add a night to the correction list (nightly, after verify-build)")
     sp.add_argument("--runs", required=True, help="the run's --out folder")

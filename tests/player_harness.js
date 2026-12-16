@@ -7,7 +7,7 @@ const src = fs.readFileSync(process.argv[2], "utf8");
 const scenario = process.argv[3];
 
 function make() {
-  const els = {}, listeners = {}, raf = [], fetched = [];
+  const els = {}, listeners = {}, raf = [], fetched = [], drawn = [];
   const mk = id => els[id] || (els[id] = { id, textContent: "", className: "", hidden: false, value: "", tagName: "DIV", dataset: {},
     children: [], classList: { toggle() {} }, appendChild(c) { this.children.push(c); }, onclick: null, onchange: null,
     blur() {}, disabled: false });
@@ -20,7 +20,9 @@ function make() {
     pause() { this.paused = true; } });
   Object.defineProperty(v, "currentTime", { get() { return this._t; }, set(x) { this._t = isNaN(this.duration) ? x : Math.min(x, this.duration); this.ended = false; } });
   Object.defineProperty(v, "src", { get() { return this._src; }, set(x) { this._src = x; this.paused = true; this.ended = false; this.readyState = 0; this._t = 0; this.duration = NaN; } });
-  const c = mk("c"); c.width = 0; c.height = 0; c.getContext = () => ({ clearRect() {}, strokeRect() {} });
+  const c = mk("c"); c.width = 0; c.height = 0;
+  const ctx = { strokeStyle: "", lineWidth: 0, clearRect() { drawn.length = 0; }, strokeRect(x) { drawn.push([this.strokeStyle, Math.round(x)]); } };
+  c.getContext = () => ctx;
   const g = {
     document: { getElementById: mk, createElement: () => mk("_" + Math.random()), querySelectorAll: () => [], addEventListener() {} },
     requestAnimationFrame: f => raf.push(f), localStorage: { getItem: () => "", setItem() {} }, confirm: () => true,
@@ -29,16 +31,20 @@ function make() {
     location: {}, console, __raf: raf,
   };
   const fn = new Function(...Object.keys(g), src + "\n;return {tick: () => { const q = __raf.splice(0); q.forEach(f => f()); }};");
-  return { v, els, fetched, api: fn(...Object.values(g)) };
+  return { v, els, fetched, drawn, api: fn(...Object.values(g)) };
 }
 const settle = () => new Promise(r => setTimeout(r, 0));
 const text = el => (el && el.textContent) || "";
 
 (async () => {
-  const { v, els, api, fetched } = make();
+  const { v, els, api, fetched, drawn } = make();
   await settle();                                   // the saved-answers fetch has answered: the first clip is loaded
   const out = {};
-  if (scenario === "ended_early") {                 // the mp4 is shorter than the clip's nominal end
+  if (scenario === "boxes") {                       // which boxes are drawn at a moment (the probe times come as argv[4])
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
+    out.bluenote_hidden = els.bluenote ? els.bluenote.hidden : true;   // the page's HTML hides it; only the script shows it
+    for (const t of JSON.parse(process.argv[4])) { v._t = parseFloat(t); v.paused = true; api.tick(); out["at_" + t] = drawn.slice(); }
+  } else if (scenario === "ended_early") {                 // the mp4 is shorter than the clip's nominal end
     v.readyState = 1; v.duration = 1799.4; v.fire("loadedmetadata");
     v._t = 1799.4; v.paused = true; v.ended = true; v.fire("ended"); api.tick();
     out.toggle_after_end = text(els.toggle);
