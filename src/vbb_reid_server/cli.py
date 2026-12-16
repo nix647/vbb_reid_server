@@ -457,7 +457,8 @@ def cmd_verify_refs(args) -> None:
         print(f"[verify-refs] {p['key']}: {len(p['photos'])} picture(s) over {len({x['day'] for x in p['photos']})} day(s)"
               + (", all the board's name, not confirmed" if board else ""))
     print(f"[verify-refs] dropped: {refs['dropped']} ({len(removed)} picture(s) a reviewer removed are never picked)"
-          f"\n[verify-refs] written to {out}")
+          f"\n[verify-refs] {len(refs.get('merged') or {})} merged id(s) count as the person they were merged into, "
+          f"on every night's results\n[verify-refs] written to {out}")
 
 
 def cmd_verify_build(args) -> None:

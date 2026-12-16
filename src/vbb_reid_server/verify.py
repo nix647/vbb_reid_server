@@ -34,6 +34,12 @@ confirmations come in; each day gives its clearest face (``pick_references``' ``
 leave far fewer people with pictures keeps the old file (:func:`write_refs`). The backend sends no names, so a reviewer
 types a person's name once on a night's page or a batch: kept on the box only in ``names.json`` (plus ``names.log``),
 written only by the page server, one name per person and no two people with the same one, shown on every page.
+
+Owner 2026-12-16 (plan decision 41): results follow merges. ``verify-refs`` writes ``refs.json``'s ``merged`` (an id the
+backend merged into another -> the person it ended up as, from the roster it just read) and the list page reads it when
+it scores, so a night drawn before a merge counts the two ids as one person (:func:`fold_person`). A save carries only
+the answers it changed, and they are merged into the saved ones per picture under a lock (:meth:`Store.save_marks`): two
+reviewers on one night add up, and a night marked done stays done. Each reference picture shows the date it was taken.
 """
 
 from __future__ import annotations
@@ -62,6 +68,7 @@ NIGHT_RE = re.compile(r"^\d+_\d{4}-\d{2}-\d{2}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")  # a sighting or person id in a /fix path
 _REMOVE_LOCK = threading.Lock()  # the page server is threaded: two removals must not save over each other
 _NAMES_LOCK = threading.Lock()  # likewise two names typed at once
+_MARKS_LOCK = threading.Lock()  # and two pages saving a night's answers: read, merge and write as one step
 NAME_MAX = 40
 
 
@@ -90,7 +97,9 @@ def pick_references(ex, facility: str, answer_files: list[Path], *, one_face, ex
     keys (the alias file's H1..); a picture with two different answers across files is dropped. ``answers``:
     more answers (sid -> key) given directly, counted like a file's. ``quality(sid, day)``: the cached face's raw norm
     (None ranks last); with it, each day gives its clearest face and the days with the clearest faces go first (owner
-    2026-12-09: a blurry reference is no use to a reviewer), as the board's pictures already do."""
+    2026-12-09: a blurry reference is no use to a reviewer), as the board's pictures already do. ``merged`` in the
+    result (owner 2026-12-16, #158): this facility's ids the backend merged into another person -> the person they
+    ended up as (a chain followed to its end), so the page can score the two as one."""
     roster = ex.roster(facility)  # key -> this facility's person_id
     answers_of: dict[str, set[str]] = defaultdict(set)
     for f in answer_files:
@@ -138,8 +147,10 @@ def pick_references(ex, facility: str, answer_files: list[Path], *, one_face, ex
                     s = pool[key][d].pop()
                     photos.append({"sighting_id": s.sighting_id, "day": s.day, "url": s.image_url, "confirmed": True})
         people.append({"person_id": roster[key], "key": key, "name": ex.names.get(key, ""), "photos": photos})
+    merged = {pid: ex.fold(pid) for pid, p in sorted(ex.people.items())
+              if p.merged_into and p.facility_id == facility and ex.fold(pid) != pid}
     return {"facility_id": facility, "built_at": int(time.time()), "per_person": per_person,
-            "dropped": dict(sorted(dropped.items())), "people": people}
+            "dropped": dict(sorted(dropped.items())), "merged": merged, "people": people}
 
 
 def _rank(q) -> float:
@@ -382,9 +393,24 @@ def _by(rows, field) -> dict[str, int]:
 
 
 # ------------------------------------------------------------------------ scoring --
-def score_night(frozen: dict, marks: dict) -> dict:
+def fold_person(pid, merged: dict[str, str]):
+    """``pid`` followed through ``merged`` (an id -> the person it was merged into) to the end of the chain; a cycle
+    stops where it closes. Anything that isn't a text id comes back as it was."""
+    if not isinstance(pid, str):
+        return pid
+    seen = {pid}
+    while pid in merged and merged[pid] not in seen:
+        pid = merged[pid]
+        seen.add(pid)
+    return pid
+
+
+def score_night(frozen: dict, marks: dict, merged: dict[str, str] | None = None) -> dict:
     """Right = the answer is the machine's person; wrong = another person, or someone not on the list; can't tell
-    is left out of precision."""
+    is left out of precision. ``merged`` (:meth:`Store.merged`): merges are followed for the answer and for the machine's
+    name, so a person the backend merged into another after the night was drawn counts as that other person (owner
+    2026-12-16, #158); ``per_person`` is keyed by the survivor, ``wrong_items`` keep what the machine said."""
+    m = merged or {}
     by_key = {p["key"]: p["person_id"] for p in frozen["people"]}
     t = {"right": 0, "wrong": 0, "cant_tell": 0, "unanswered": 0}
     per_via: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -401,10 +427,11 @@ def score_night(frozen: dict, marks: dict) -> dict:
         if a == CANT:
             t["cant_tell"] += 1
             continue
-        ok = by_key.get(a) == it["person_id"]
+        pa = by_key.get(a)
+        ok = pa is not None and fold_person(pa, m) == fold_person(it["person_id"], m)
         t["right" if ok else "wrong"] += 1
         per_via[it["via"]][0 if ok else 1] += 1
-        per_person[it["person_id"]][0 if ok else 1] += 1
+        per_person[fold_person(it["person_id"], m)][0 if ok else 1] += 1
         if not ok:
             wrong.append({"i": i, "answer": a, "machine": it["person_id"], "via": it["via"],
                           "face_sim": it["face_sim"], "body_sim": it["body_sim"]})
@@ -453,7 +480,14 @@ class Store:
         return {"answers": {}, "seen": [], "failed": [], "submitted": False, "reviewer": "", "updated_at": None}
 
     def save_marks(self, night: str, frozen: dict, body: dict) -> dict:
-        """Validates against the frozen night: item indexes in range, answers among the page's choices."""
+        """Validates against the frozen night: item indexes in range, answers among the page's choices. The body's
+        answers are CHANGES (owner 2026-12-16, #150): each replaces the saved answer for its picture and every other
+        saved answer stays, so two pages open on one night add up instead of wiping each other. ``seen`` and
+        ``failed`` are joined with the saved ones (``failed`` minus ``seen``), and a night marked done stays done. The
+        read, merge and write are one step under ``_MARKS_LOCK``. A saved file that isn't JSON raises ``ValueError``
+        and one whose answers aren't an object does too: neither is written over. -> the whole merged marks."""
+        if not isinstance(body, dict):
+            raise ValueError("the answers must come as an object")
         n = len(frozen["items"])
         allowed = {p["key"] for p in frozen["people"]} | {OTHER, CANT}
         answers = body.get("answers")
@@ -464,17 +498,23 @@ class Store:
             if not (isinstance(k, str) and k.isdigit() and int(k) < n) or v not in allowed:
                 raise ValueError(f"bad answer {k!r}: {v!r}")
             clean[k] = v
-        idx = lambda xs: sorted({int(x) for x in xs if isinstance(x, int) and 0 <= x < n})  # noqa: E731
-        old = self.marks(night)
-        seen = sorted(set(old.get("seen") or []) | set(idx(body.get("seen") or [])))
-        failed = [i for i in idx(body.get("failed") or []) if i not in seen]
+        idx = lambda xs: sorted({int(x) for x in xs if isinstance(x, int) and 0 <= x < n}) if isinstance(xs, list) else []  # noqa: E731
         reviewer = str(body.get("reviewer") or "")[:40]
-        out = {"answers": clean, "seen": seen, "failed": failed, "submitted": bool(body.get("submitted")),
-               "reviewer": reviewer, "updated_at": int(time.time())}
-        _atomic_json(self.root / night / "marks.json", out)
-        with (self.root / night / "marks.log").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": out["updated_at"], "answered": len(clean), "seen": len(seen),
-                                 "submitted": out["submitted"], "reviewer": reviewer}) + "\n")
+        with _MARKS_LOCK:
+            old = self.marks(night)
+            saved = old.get("answers", {}) if isinstance(old, dict) else None
+            if not isinstance(saved, dict):
+                raise ValueError(f"{night}/marks.json is damaged (its answers are not an object): not saved over")
+            seen = sorted(set(idx(old.get("seen") or [])) | set(idx(body.get("seen") or [])))
+            failed = [i for i in sorted(set(idx(old.get("failed") or [])) | set(idx(body.get("failed") or [])))
+                      if i not in seen]
+            out = {"answers": {**saved, **clean}, "seen": seen, "failed": failed,
+                   "submitted": bool(old.get("submitted")) or bool(body.get("submitted")),
+                   "reviewer": reviewer, "updated_at": int(time.time())}
+            _atomic_json(self.root / night / "marks.json", out)
+            with (self.root / night / "marks.log").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": out["updated_at"], "answered": len(out["answers"]), "changed": len(clean),
+                                     "seen": len(seen), "submitted": out["submitted"], "reviewer": reviewer}) + "\n")
         return out
 
     def image(self, night: str, kind: str, a: int, b: int = 0) -> bytes | None:
@@ -530,6 +570,18 @@ class Store:
                 fh.write(json.dumps({"at": stamp, "sighting_id": sid, "person_id": pid, "removed": out,
                                      "reviewer": reviewer}) + "\n")
         return removed_photos(p, load_removed(self.root))
+
+    def merged(self) -> dict[str, str]:
+        """The merges as the last rebuild of ``refs.json`` saw them (id -> the person it was merged into; owner
+        2026-12-16, #158). Current, not frozen, so a merge made after a night was drawn counts on that night too. {} when
+        the file or its ``merged`` is missing or unreadable, and only ``str -> str`` entries are kept: never raises, so
+        the list page still opens."""
+        try:
+            m = json.loads((self.root / "refs.json").read_text(encoding="utf-8")).get("merged")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return {k: v for k, v in m.items() if isinstance(k, str) and isinstance(v, str) and k != v} \
+            if isinstance(m, dict) else {}
 
     def refs_built_at(self):
         f = self.root / "refs.json"
@@ -637,7 +689,8 @@ def _name_of(p: dict, names: dict | None) -> str:
 
 
 def page_data(fz: dict, removed: dict | None = None, names: dict | None = None) -> dict:
-    """What the reviewer's page receives: labels, names and picture counts. No machine output, no links.
+    """What the reviewer's page receives: labels, names, picture counts and the date each reference picture was taken
+    (``days``, in picture order; owner 2026-12-16, #150). No machine output, no links.
     Only people with reference pictures are offered: one nobody can recognise is no use as a choice, and a
     person without a single labeled picture has no references, so the machine cannot name them either.
     ``ref`` keeps the person's place in ``frozen.json`` for ``/ref/<night>/<ref>/<j>``. ``removed``
@@ -645,7 +698,7 @@ def page_data(fz: dict, removed: dict | None = None, names: dict | None = None) 
     ``names`` (:func:`load_names`) are today's, also on a night drawn before they were typed."""
     people = [{"key": p["key"], "name": _name_of(p, names), "label": person_label(p["key"], _name_of(p, names)),
                "photos": len(p["photos"]), "ref": i, "unconf": unconfirmed_photos(p),
-               "removed": removed_photos(p, removed or {})}
+               "removed": removed_photos(p, removed or {}), "days": [str(ph.get("day") or "") for ph in p["photos"]]}
               for i, p in enumerate(fz["people"]) if p["photos"]]
     return {"day": fz["day"], "n": len(fz["items"]), "people": people}
 
@@ -662,7 +715,7 @@ def fix_page_data(store: Store, machine: str) -> dict:
     people, removed, names = store.fix_people(), store.removed(), store.names()
     offered = [{"key": p["key"], "name": _name_of(p, names), "label": person_label(p["key"], _name_of(p, names)),
                 "photos": len(p["photos"]), "ref": i, "unconf": unconfirmed_photos(p),
-                "removed": removed_photos(p, removed)}
+                "removed": removed_photos(p, removed), "days": [str(ph.get("day") or "") for ph in p["photos"]]}
                for i, p in enumerate(people) if p.get("photos")]
     me = next((o for o in offered if str(people[o["ref"]]["person_id"]) == machine), None)
     todo = store.fix_todo().get(machine, [])
@@ -851,6 +904,7 @@ img.zoomable,.ref img,.refs img,#pic,.panel button img{cursor:zoom-in}
 img.removed{opacity:.35;outline:3px dashed var(--bad);outline-offset:1px}
 .linkish{background:none;border:0;color:var(--accent);cursor:pointer;font-size:12px;padding:0 4px;white-space:nowrap}
 .namebox{display:inline-flex;gap:4px;align-items:center}.namebox input{width:10em;font-size:14px}
+.rp{display:inline-flex;flex-direction:column;align-items:center;gap:1px}.rp small{font-size:11px;color:var(--muted);line-height:1.1}
 </style>
 <div class="zoom" id="zoom" hidden><img id="zimg" alt="enlarged picture"><div class="zbar"><span id="zcap"></span>
 <span id="zact"></span><button id="zclose">Close (Esc)</button></div></div>
@@ -878,7 +932,12 @@ function refRow(row, p, src, shown, toggle, onPick){ const gone = p.removed || [
     const im = document.createElement("img"); im.loading = "lazy"; im.alt = "reference picture"; im.src = src(j);
     if (unconf.includes(j)) { im.className = "unconf"; im.title = NOTE; }
     if (out) { im.classList.add("removed"); im.title = "removed: not this person"; }
-    im.onclick = ev => { ev.stopPropagation(); onPick(j); }; row.appendChild(im); }
+    im.onclick = ev => { ev.stopPropagation(); onPick(j); };
+    const fig = document.createElement("span"); fig.className = "rp"; fig.appendChild(im);  // the date it was taken, under it
+    const d = (p.days || [])[j];
+    if (d) { const sm = document.createElement("small"); sm.textContent = /^\\d{4}-\\d{2}-\\d{2}$/.test(d) ? d.slice(5) : d; sm.title = d;
+      fig.appendChild(sm); }
+    row.appendChild(fig); }
   const note = (cls, text) => { const n = document.createElement("span"); n.className = cls; n.textContent = text; row.appendChild(n); };
   if (unconf.some(j => !gone.includes(j))) note("unconf-note", NOTE);
   if (gone.length >= p.photos) note("muted", "no reference pictures left");
@@ -897,7 +956,8 @@ function zoomRef(p, j, src, label, post, redraw){ const out = (p.removed || []).
       p.removed = (await r.json()).removed; redraw(); zoomRef(p, j, src, label, post, redraw); }
     catch (e) { b.disabled = false; msg.textContent = "Not saved: " + e.message; } };
   box.append(b, " ", msg);
-  zoom(src(j), label + " · reference " + (j + 1) + " of " + p.photos + ((p.unconf || []).includes(j) ? " · " + NOTE : "")
+  zoom(src(j), label + " · reference " + (j + 1) + " of " + p.photos + ((p.days || [])[j] ? " · taken " + p.days[j] : "")
+    + ((p.unconf || []).includes(j) ? " · " + NOTE : "")
     + (out ? " · removed: not this person" : ""), box); }
 // An inline name box after ``anchor``: the person's name typed once, kept on the box (names.json) and shown on every
 // page. save(name) -> a fetch promise answering {name, label}; done(answer) repaints the page.
@@ -925,7 +985,7 @@ def _pct(x):
 def index_html(store: Store) -> str:
     e = html.escape
     rows, tot_via, tot_person, wrong_rows = [], defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0]), []
-    typed = store.names()
+    typed, merged = store.names(), store.merged()
     names = {}  # person_id -> label
     answer_label: dict[tuple[str, str], str] = {}  # (night, key) -> the label of the person that answer names
     for night in store.nights():
@@ -933,7 +993,7 @@ def index_html(store: Store) -> str:
         names.update({p["person_id"]: person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         answer_label.update({(night, p["key"]): person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         done = bool(mk.get("submitted"))
-        sc = score_night(fz, mk) if done else None
+        sc = score_night(fz, mk, merged) if done else None
         state = "done" if done else (f"{len(mk.get('answers') or {})} of {len(fz['items'])} answered" if mk.get("answers") else "not started")
         res = (f"<span class=ok>{sc['right']} right</span> · <span class=bad>{sc['wrong']} wrong</span> · "
                f"{sc['cant_tell']} can't tell") if sc else "<span class=muted>shown when done</span>"
@@ -1018,6 +1078,7 @@ larger. A reference picture that doesn't show its person can be removed from the
 <script>
 const D = __DATA__, NIGHT = __NIGHT__;
 let marks = {answers:{}, seen:[], failed:[], submitted:false, reviewer:""}, loaded = false, cur = 0, timer = null, pending = false;
+let dirty = {}, chain = Promise.resolve();  // dirty: the answers given here and not saved yet; chain: saves go one after another
 const seen = new Set(), failed = new Set();
 const $ = id => document.getElementById(id);
 $("title").textContent = "Night " + D.day;
@@ -1050,16 +1111,24 @@ function show(){ const pic = $("pic"), i = cur;  // i: a late load of an earlier
   pic.onload = () => { if (i === cur) { seen.add(i); failed.delete(i); } };
   pic.onerror = () => { if (i === cur) { if (!seen.has(i)) failed.add(i); status("Picture " + (i + 1) + " did not load", true); } };
   pic.src = "/img/" + NIGHT + "/" + cur;
-  document.querySelectorAll(".choices button").forEach(b => b.classList.toggle("on", marks.answers[String(cur)] === b.dataset.v));
+  refresh(); }
+function refresh(){ document.querySelectorAll(".choices button").forEach(b => b.classList.toggle("on", marks.answers[String(cur)] === b.dataset.v));
   progress(); }
 function answer(v){ if (!loaded) { status("Still loading saved answers…", true); return; }
   if (!seen.has(cur)) { status("Wait for the picture to show before answering", true); return; }
-  marks.answers[String(cur)] = v; queue(); if (cur < D.n - 1) { cur++; } show(); }
+  marks.answers[String(cur)] = v; dirty[String(cur)] = v; queue(); if (cur < D.n - 1) { cur++; } show(); }
 function queue(){ pending = true; clearTimeout(timer); timer = setTimeout(save, 400); }
-async function save(){ if (!loaded) return false; const body = {answers: marks.answers, seen: [...seen], failed: [...failed],
-    submitted: marks.submitted, reviewer: $("reviewer").value};
+// A save sends only the answers given on this page since the last one; the server adds them to what other pages saved.
+function save(){ chain = chain.then(saveNow, saveNow); return chain; }
+async function saveNow(){ if (!loaded) return false; const sent = Object.assign({}, dirty);
+  const body = {answers: sent, seen: [...seen], failed: [...failed], submitted: marks.submitted, reviewer: $("reviewer").value};
   try { const r = await fetch("/n/" + NIGHT + "/marks", {method: "POST", headers: {"Content-Type": "application/json", "X-Review": "1"}, body: JSON.stringify(body)});
-    if (!r.ok) throw new Error(await r.text()); pending = false; status("Saved"); return true; }
+    if (!r.ok) throw new Error(await r.text());
+    const m = await r.json();
+    for (const k of Object.keys(sent)) if (dirty[k] === sent[k]) delete dirty[k];  // answered again meanwhile: still to send
+    for (const k of Object.keys(m.answers || {})) if (!(k in dirty)) marks.answers[k] = m.answers[k];  // saved from another page
+    if (m.submitted) marks.submitted = true;
+    pending = Object.keys(dirty).length > 0; refresh(); status("Saved"); return true; }
   catch (e) { status("Not saved: " + e.message, true); return false; } }
 $("prev").onclick = () => { if (cur > 0) { cur--; show(); } };
 $("next").onclick = () => { if (cur < D.n - 1) { cur++; show(); } };
