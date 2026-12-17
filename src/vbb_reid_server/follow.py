@@ -478,7 +478,8 @@ def _not_fresh(A: "act.ActStore", night: str) -> str | None:
         mk = A.marks(night)
     except ValueError:   # a damaged answers file: someone has answered
         return "answered"
-    return "answered" if mk["answers"] or mk["done"] else None
+    # a unit whose last tick was taken back has no answer left, but someone answered it: its log says so
+    return "answered" if mk["answers"] or mk["done"] or A.first_answer_at(night) is not None else None
 
 
 def units_to_follow(A: "act.ActStore", facility, days: list[str], n: Counter) -> list[str]:

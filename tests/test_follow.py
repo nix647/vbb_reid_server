@@ -107,6 +107,16 @@ def test_a_unit_already_answered_is_never_given_blue_boxes(recording, tmp_path):
     assert any("units already answered" in x for x in logs)
 
 
+def test_a_unit_answered_and_then_unticked_still_counts_as_answered(recording, tmp_path):
+    root = tmp_path / "verify"
+    fz = drawn_unit(root)
+    A = act.ActStore(root)
+    A.save(UNIT, fz, {"i": 0, "answer": ["holding"]})
+    A.save(UNIT, fz, {"i": 0, "answer": []})  # the last tick taken back: no answer is left, but someone has answered
+    written, logs = run_build(root, recording, tmp_path, make_follower=lambda s: pytest.fail("no follower is needed"))
+    assert written == [] and any("units already answered" in x for x in logs)
+
+
 def test_a_unit_answered_while_it_was_followed_gets_no_file(recording, tmp_path):
     root = tmp_path / "verify"
     fz = drawn_unit(root)

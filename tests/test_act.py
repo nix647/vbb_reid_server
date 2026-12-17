@@ -657,6 +657,28 @@ def test_the_volume_with_no_scored_answer_is_reported():
     assert "50 of 200" in t["overall"]["text"]
 
 
+
+# ------------------------------------------------------------- several answers per clip (#87) --
+def test_a_clip_agrees_when_the_systems_name_is_one_of_the_ticked_answers():
+    # owner 2026-12-17: "as long as it matches one of them, it is correct"
+    items = [_it(i, "73", "holding") for i in range(5)] + [_it(5, "73", "chores")]
+    answers = {"0": ["holding", "feeding"], "1": ["feeding", "soothing"], "2": ["nearby", "not_with_baby"],
+               "3": ["holding", "not_with_baby"], "4": ["holding"], "5": ["holding", "soothing"]}
+    t = act.tally(_unit("73", items, {"holding": 10, "chores": 5}), {"answers": answers})
+    assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (3, 5)
+    assert (t["not_with_baby"], t["unscored"], t["unanswered"]) == (2, 1, 0)  # not with the baby beside the name agrees
+    # how much the agreement leans on several ticks: scored clips only (clip 5's name is not scored)
+    assert t["ticks"] == {"scored": 5, "several": 4, "agree": 3, "agree_several": 2}
+
+
+def test_an_old_single_answer_reads_as_one_tick_and_an_odd_one_as_unanswered():
+    items = [_it(i, "73", "holding") for i in range(8)]
+    answers = {"0": "holding", "1": [], "2": ["holding", "bogus"], "3": 5, "4": ["holding", "cant_tell"],
+               "5": ["holding", "holding"], "6": ["cant_tell"], "7": "wrong_person"}
+    t = act.tally(_unit("73", items, {"holding": 10}), {"answers": answers})
+    assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (1, 1)
+    assert (t["unanswered"], t["cant_tell"], t["wrong_person"]) == (5, 1, 1)
+
 def _pool(*units):
     return act.pooled([(fz, {"answers": ans}) for fz, ans in units])
 
@@ -833,7 +855,9 @@ def test_an_open_unit_serves_nothing_the_system_said(served):
                 continue  # the list's coverage table counts cut clips per unit; no clip is marked
             assert secret not in text, (path, secret)
     data = _data(next(t for p, t in seen if p == f"/act/{UNIT}"))
-    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "items"} and data["n"] == 3 and data["done"] is False
+    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "single", "items"} and data["n"] == 3 \
+        and data["done"] is False
+    assert data["single"] == list(act.NOT_SCORED)  # which answers stand alone: the same on every unit
     assert data["has_blue"] is False   # no follow.json in this unit
     for it in data["items"]:
         assert set(it) == {"i", "parts"} and len(it["parts"]) == 1
@@ -892,12 +916,12 @@ def test_an_answer_is_saved_atomically_and_a_later_one_replaces_it(served):
     assert _answer(base, 1, "bath", reviewer="me")[0] == 200
     assert _answer(base, 0, "cant_tell")[0] == 200
     saved = json.loads((unit / "act_marks.json").read_text())
-    assert saved["answers"] == {"1": "bath", "0": "cant_tell"} and saved["reviewer"] == "me" and not saved.get("done")
+    assert saved["answers"] == {"1": ["bath"], "0": ["cant_tell"]} and saved["reviewer"] == "me" and not saved.get("done")
     log = [json.loads(x) for x in (unit / "act_marks.log").read_text().splitlines()]
-    assert [(r["i"], r["answer"]) for r in log] == [(1, "feeding"), (1, "bath"), (0, "cant_tell")]  # the log keeps both
-    assert log[1]["replaced"] == "feeding" and log[0]["replaced"] is None
+    assert [(r["i"], r["answer"]) for r in log] == [(1, ["feeding"]), (1, ["bath"]), (0, ["cant_tell"])]  # the log keeps both
+    assert log[1]["replaced"] == ["feeding"] and log[0]["replaced"] is None
     assert not list(unit.glob("*.tmp"))
-    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"1": "bath", "0": "cant_tell"}
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"1": ["bath"], "0": ["cant_tell"]}
 
 
 def test_only_valid_answers_from_the_page_itself_are_saved(served):
@@ -946,6 +970,66 @@ def test_nothing_can_be_answered_once_the_unit_is_done(served):
     assert _answer(base, 1, "holding", done=True)[0] == 400  # but an answer riding along is refused
     assert _data(_req(f"{base}/act/{UNIT}")[1].decode())["done"] is True  # and the page stops offering buttons
 
+
+
+def test_ticks_save_as_one_set_in_the_buttons_order_and_unticking_the_last_clears_the_clip(served):
+    base, root, _, _ = served
+    unit = root / "act" / UNIT
+    assert _answer(base, 0, ["feeding", "holding"], reviewer="me")[0] == 200
+    assert json.loads((unit / "act_marks.json").read_text())["answers"] == {"0": ["holding", "feeding"]}
+    assert "1 of 3" in _req(f"{base}/act")[1].decode()
+    code, body, _ = _answer(base, 0, [])
+    assert code == 200 and json.loads(body)["answers"] == {}
+    assert json.loads((unit / "act_marks.json").read_text())["answers"] == {}
+    assert "0 of 3" in _req(f"{base}/act")[1].decode()
+    log = [json.loads(x) for x in (unit / "act_marks.log").read_text().splitlines()]
+    assert [(r["i"], r["answer"], r["replaced"]) for r in log] == [(0, ["holding", "feeding"], None),
+                                                                   (0, [], ["holding", "feeding"])]
+
+
+def test_cant_tell_and_the_box_answer_stand_alone_and_odd_sets_are_refused(served):
+    base, root, _, _ = served
+    for bad in (["holding", "cant_tell"], ["wrong_person", "cant_tell"], ["soothing", "wrong_person"],
+                ["holding", "bathing"], ["holding", "holding"], [1], {"holding": True}, 3, ""):
+        assert _answer(base, 0, bad)[0] == 400, bad
+    assert not (root / "act" / UNIT / "act_marks.json").exists()
+    assert _answer(base, 0, ["cant_tell"])[0] == 200 and _answer(base, 1, ["wrong_person"])[0] == 200  # alone they save
+    assert _answer(base, 2, "bath")[0] == 200  # a page from before this version sends one answer: one tick
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"0": ["cant_tell"], "1": ["wrong_person"],
+                                                                          "2": ["bath"]}
+
+
+def test_saved_answers_are_read_as_sets_whatever_shape_they_were_saved_in(served):
+    base, root, _, _ = served
+    (root / "act" / UNIT / "act_marks.json").write_text(
+        json.dumps({"answers": {"0": "holding", "1": [], "2": ["x"]}, "done": False, "reviewer": ""}))
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"0": ["holding"]}
+    assert "1 of 3" in _req(f"{base}/act")[1].decode()
+
+
+def test_results_say_how_often_several_answers_were_ticked_and_the_rule(served):
+    base, _, _, fz = served
+    a, b, c = fz["items"]
+    assert _answer(base, a["i"], [a["expected"], "soothing"])[0] == 200            # agrees, two ticks
+    assert _answer(base, b["i"], ["nearby", "soothing"])[0] == 200                 # differs, two ticks
+    assert _answer(base, c["i"], [c["expected"]])[0] == 200                        # agrees, one tick
+    assert _answer(base, done=True)[0] == 200
+    text = html.unescape(_req(f"{base}/act/{UNIT}/results")[1].decode())
+    assert "2 of 3 scored clips" in text and "1 of the 2 agreeing clips" in text
+    assert "one of the answers ticked" in text
+    assert "soothing + nearby" in text  # where the answer differed: every tick, in the buttons' order
+    assert "unless the system's name was ticked too" in text
+    page = html.unescape(_req(f"{base}/act")[1].decode())
+    assert "2 of 3 scored clips" in page and "1 of the 2 agreeing clips" in page and "one of the answers ticked" in page
+
+
+def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_scored(served):
+    base, *_ = served
+    page = html.unescape(_req(f"{base}/act/{UNIT}")[1].decode())
+    assert "Tick every answer that fits" in page
+    words = page.lower().replace("system-ui", "")  # the font's name
+    assert "agree" not in words and "system" not in words and "one of the answers ticked" not in page
+    assert _data(page)["single"] == ["cant_tell", "wrong_person"]
 
 def test_pages_refuse_a_foreign_host_name(served):
     base, *_ = served
@@ -1409,12 +1493,12 @@ PLAYER_NODE = shutil.which("node")
 HARNESS = Path(__file__).with_name("player_harness.js")
 
 
-def _player(tmp_path, scenario, parts):
+def _player(tmp_path, scenario, parts, n_items=1, options=None):
     """Run the page's own script against the fake video of ``player_harness.js``; -> its JSON answer."""
-    data = act.page_data("5_2026-11-27_73", {"day": DAY, "items": [{"i": 0, "parts": [
+    data = act.page_data("5_2026-11-27_73", {"day": DAY, "items": [{"i": i, "parts": [
         {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
-        for j, (a, b) in enumerate(parts)]}]})
-    data["options"] = [["holding", "x"]]
+        for j, (a, b) in enumerate(parts)]} for i in range(n_items)]})
+    data["options"] = [list(o) for o in options] if options else [["holding", "x"]]
     page = act.night_html(data)
     script = tmp_path / "player.js"
     script.write_text(page.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
@@ -1448,3 +1532,27 @@ def test_the_player_still_goes_on_from_part_to_part_and_replays(tmp_path):
     assert out["start"] == 995 and out["src"].endswith("/video/0/1") and out["part2_start"] == 0
     assert out["stopped"] is True and "start of the clip" in out["toggle"]
     assert out["plays"][-1]["t"] == 995 and out["plays"][-1]["src"].endswith("/video/0/0")  # replay: part 0, its clip_from
+
+
+@needs_node
+def test_ticks_save_one_at_a_time_as_whole_sets_and_the_clip_stays_until_the_reviewer_moves_on(tmp_path):
+    out = _player(tmp_path, "ticks", [(995, 1800)], n_items=2, options=act.KIND_OPTIONS)
+    assert out["posted_while_first_waits"] == 1  # the second tick waits for the first save: they cannot arrive out of order
+    assert out["bodies"] == [["holding"], ["holding", "feeding"], ["wrong_person"], ["holding"], [], ["holding"]]
+    assert out["src"].endswith("/video/0/0")  # ticking never jumps to the next clip
+    assert out["done_waits"] is True and out["last_post"] == {"done": True}  # "Mark done" waits for the tick before it
+    assert "Marking this unit done" in out["late_status"]  # a tick after "Mark done" is refused in sight, never lost
+    assert out["after_next"].endswith("/video/1/0")  # the right-arrow key moves on
+
+
+@needs_node
+def test_a_save_that_fails_stays_in_sight_holds_up_done_and_a_re_read_keeps_newer_ticks(tmp_path):
+    out = _player(tmp_path, "fail", [(995, 1800)], n_items=2, options=act.KIND_OPTIONS)
+    assert "Not saved" in out["after_fail"] and "clip 1" in out["after_fail"]
+    assert "Not saved" in out["after_other_save"] and "clip 1" in out["after_other_save"]  # a later save elsewhere hides nothing
+    assert out["done_refused"] is True and "clip 1" in out["after_done"]  # the unit is not closed over a change that did not save
+    assert out["after_fix"] == "Saved"
+    assert out["bodies"] == [[0, ["holding"]], [0, ["holding", "feeding"]], [1, ["changing"]], [0, ["holding", "feeding"]],
+                             [0, ["holding", "feeding", "soothing"]], [0, ["holding", "feeding", "soothing", "nearby"]],
+                             [0, ["holding", "feeding", "dressing_drying", "soothing", "nearby"]]]  # nearby survived the re-read
+    assert out["end"] == "Saved"

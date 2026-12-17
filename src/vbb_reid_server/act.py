@@ -19,8 +19,9 @@ The review unit is one board's day, ``<facility>_<day>_<did>``:
 - ``ActStore`` and the page helpers: what ``verify-serve`` serves under ``/act``. The browser receives only a clip's address
   on this server (``/act/<unit>/video/<i>``, which streams that item's footage and nothing else), its start and end, the
   boxes and the frame size; no link to the picture site, and not the system's kind, the person or the expected answer,
-  which stay in ``frozen.json``. Answers save to ``act_marks.json`` (atomic) plus a line in ``act_marks.log``; results open
-  only for units marked done, and a done unit takes no more answers.
+  which stay in ``frozen.json``. A clip's answer is the set of answers ticked for it (``ticks``); answers save to
+  ``act_marks.json`` (atomic) plus a line in ``act_marks.log``; results open only for units marked done, and a done unit
+  takes no more answers.
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ from zoneinfo import ZoneInfo
 from .metrics import cp_lower
 from .verify import _STYLE, IMAGE_PREFIX, MAX_POST, _atomic_json, _js
 
-# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is.
+# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is. Any of the first eight
+# can be ticked together (owner 2026-12-17: "one activity may be judged in different ways"); the last two stand alone.
 KIND_OPTIONS: list[tuple[str, str]] = [
     ("holding", "抱着宝宝"),
     ("changing", "换尿布"),
@@ -61,7 +63,7 @@ KIND_OPTIONS: list[tuple[str, str]] = [
     ("cant_tell", "看不清"),
 ]
 OPTION_KEYS = [k for k, _ in KIND_OPTIONS]
-NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the activity's name
+NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the activity's name: ticked alone, never beside another
 _EXPECTED = {"holding": "holding", "changing": "changing", "feeding": "feeding", "bathing": "bath",
              "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
              "soothing": "soothing", "nearby": "nearby", "burping": "feeding"}
@@ -83,6 +85,20 @@ _VIDEO_PATH = re.compile(r"evidence/[A-Za-z0-9_\-./]+\.mp4")
 _RANGE = re.compile(r"bytes=(\d+-\d*|-\d+)")  # one range only; anything else is played from the start
 _ITEM_NO = re.compile(r"0|[1-9]\d*")
 _ACT_LOCK = threading.Lock()  # the page server is threaded: two answers must not save over each other
+
+
+def ticks(a) -> list[str] | None:
+    """A clip's saved answer as the ticked answers, in the buttons' order; None = unanswered. The one reading of an answer:
+    ``ActStore.save`` takes what this accepts, and every reader goes through it. One answer on its own (how a clip was
+    answered before 2026-12-17) is one tick. Anything else that is not a list of known answers, each once, with ``cant_tell``
+    or ``wrong_person`` only on its own, reads as unanswered; so does an empty list."""
+    if isinstance(a, str):
+        a = [a]
+    if not isinstance(a, list) or not a or not all(isinstance(k, str) and k in OPTION_KEYS for k in a) or len(set(a)) < len(a):
+        return None
+    if len(a) > 1 and any(k in NOT_SCORED for k in a):
+        return None
+    return [k for k in OPTION_KEYS if k in a]
 
 
 def expected_answer(kind) -> str | None:
@@ -518,15 +534,18 @@ def _volumes(counts) -> tuple[dict, int]:
 
 
 def tally(frozen: dict, marks: dict) -> dict:
-    """One unit (one board, one day): agreement per answer group (``answer_group``). An answer is scored when the system's name
-    has an expected answer and the reviewer did not say ``cant_tell`` or ``wrong_person``; ``not_with_baby`` is scored (it
-    disagrees with every name). ``lower`` is the one-sided 97.5 % Clopper-Pearson bound: within one board, one day and one
-    group the drawn clips are a uniform random subset of those that had a recording, so it holds for that row, and only there.
-    The overall share weighs each scored group by its pulled volume that day and has no bound; ``covered`` of ``total`` pulled
-    activities are of a scored group."""
+    """One unit (one board, one day): agreement per answer group (``answer_group``). A clip is scored when the system's name
+    has an expected answer and the reviewer did not say ``cant_tell`` or ``wrong_person``; it agrees when that expected answer
+    is one of the ticks (owner 2026-12-17: "as long as it matches one of them, it is correct"). ``not_with_baby`` is scored: it
+    disagrees with every name that is not ticked beside it. ``lower`` is the one-sided 97.5 % Clopper-Pearson bound: within one
+    board, one day and one group the drawn clips are a uniform random subset of those that had a recording, and each still
+    agrees or not, so it holds for that row, and only there. The overall share weighs each scored group by its pulled volume
+    that day and has no bound; ``covered`` of ``total`` pulled activities are of a scored group. ``ticks``: of the scored
+    clips, how many had several ticks, and of the agreeing ones (more ticks make agreeing easier)."""
     answers = marks.get("answers") or {}
     kinds: dict[str, list[int]] = {}
     out = {"cant_tell": 0, "wrong_person": 0, "not_with_baby": 0, "unscored": 0, "unanswered": 0}
+    tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     unscored_kinds: dict[str, int] = defaultdict(int)
     for it in frozen["items"]:
         exp = it.get("expected")
@@ -535,19 +554,24 @@ def tally(frozen: dict, marks: dict) -> dict:
         else:
             out["unscored"] += 1
             unscored_kinds[str(it.get("kind"))] += 1
-        a = answers.get(str(it["i"]))
+        a = ticks(answers.get(str(it["i"])))
         if a is None:
             out["unanswered"] += 1
             continue
-        if a in NOT_SCORED:
-            out[a] += 1
+        if a[0] in NOT_SCORED:  # ``ticks`` keeps these alone
+            out[a[0]] += 1
             continue
-        if a == "not_with_baby":
+        if "not_with_baby" in a:
             out["not_with_baby"] += 1
         if exp is None:
             continue
+        agree, several = exp in a, len(a) > 1
         kinds[exp][1] += 1
-        kinds[exp][0] += a == exp
+        kinds[exp][0] += agree
+        tk["scored"] += 1
+        tk["several"] += several
+        tk["agree"] += agree
+        tk["agree_several"] += agree and several
     vol, total = _volumes(frozen.get("counts"))
     per_kind = {k: _rate(v[0], v[1], vol.get(k, 0)) for k, v in sorted(kinds.items())}
     used = {k: r for k, r in per_kind.items() if r["scored"] and r["volume"]}
@@ -560,7 +584,13 @@ def tally(frozen: dict, marks: dict) -> dict:
     else:
         rate, text = None, f"Overall agreement: nothing scored yet ({total} activities pulled)"
     return {"did": frozen.get("did"), "per_kind": per_kind, **out, "unscored_kinds": dict(sorted(unscored_kinds.items())),
-            "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+            "ticks": tk, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+
+
+def ticks_text(tk: dict) -> str:
+    """How much the agreement leans on several ticks, and the rule that makes it lean."""
+    return (f"Several answers ticked: {tk['several']} of {tk['scored']} scored clips, and {tk['agree_several']} of the "
+            f"{tk['agree']} agreeing clips. A clip agrees when the system's name is one of the answers ticked for it.")
 
 
 def pooled(units: list[tuple[dict, dict]]) -> dict:
@@ -572,9 +602,12 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
     scored for a group does not count for it; what is left out is reported under ``excluded``."""
     cells: dict[tuple, dict] = {}
     grand = 0
+    tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     for fz, mk in units:
         t = tally(fz, mk)
         grand += t["overall"]["total"]
+        for k in tk:
+            tk[k] += t["ticks"][k]
         did = str(fz.get("did"))
         vol, _ = _volumes(fz.get("counts"))
         for k in set(t["per_kind"]) | set(vol):
@@ -605,7 +638,7 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
                 f"check does not score, or a day, board and group with no scored answer).")
     else:
         rate, text = None, "Overall agreement: nothing scored yet"
-    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "overall": {"rate": rate, "text": text}}
+    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "overall": {"rate": rate, "text": text}}
 
 
 # ------------------------------------------------------------------------------------- the store --
@@ -634,7 +667,8 @@ class ActStore:
         if f.exists():
             m = json.loads(f.read_text(encoding="utf-8"))
             if isinstance(m, dict):
-                return {"answers": dict(m.get("answers") or {}), "done": m.get("done") is True,
+                answers = {str(k): t for k, v in dict(m.get("answers") or {}).items() if (t := ticks(v)) is not None}
+                return {"answers": answers, "done": m.get("done") is True,
                         "reviewer": str(m.get("reviewer") or ""), "updated_at": m.get("updated_at")}
         return {"answers": {}, "done": False, "reviewer": "", "updated_at": None}
 
@@ -701,8 +735,10 @@ class ActStore:
         return data["items"]
 
     def save(self, night: str, frozen: dict, body) -> dict:
-        """One answer (``i`` and ``answer``) and/or ``done: true``. A later answer for the same clip replaces the earlier
-        one in ``act_marks.json``; ``act_marks.log`` keeps every one. Once the unit is done it takes no more answers: the
+        """One clip's answer (``i`` and ``answer``: the whole set ticked for it, as ``ticks`` reads it; one answer on its own,
+        from a page loaded before 2026-12-17, is one tick; an empty list unticks the last and leaves the clip unanswered)
+        and/or ``done: true``. A later set for the same clip replaces the earlier one in ``act_marks.json``;
+        ``act_marks.log`` keeps every one, with the set it replaced. Once the unit is done it takes no more answers: the
         results show what the system said, so an answer after them would no longer be blind."""
         if not isinstance(body, dict):
             raise ValueError("the answer must be an object")
@@ -714,8 +750,10 @@ class ActStore:
         if has_answer:
             if type(i) is not int or not 0 <= i < len(frozen["items"]):
                 raise ValueError(f"bad clip number {i!r}")
-            if body.get("answer") not in OPTION_KEYS:
-                raise ValueError(f"bad answer {body.get('answer')!r}")
+            new = [] if body.get("answer") == [] else ticks(body.get("answer"))
+            if new is None:
+                raise ValueError(f"bad answer {body.get('answer')!r}: known answers, each once; 看不清 and the box answer "
+                                 f"stand alone")
         reviewer = str(body.get("reviewer") or "")[:40]
         at = int(time.time())
         with _ACT_LOCK:
@@ -724,9 +762,12 @@ class ActStore:
                 raise ValueError("this unit is done: its answers can no longer be changed")
             lines = []
             if has_answer:
-                lines.append({"at": at, "i": i, "answer": body["answer"], "replaced": m["answers"].get(str(i)),
+                lines.append({"at": at, "i": i, "answer": new, "replaced": m["answers"].get(str(i)),
                               "reviewer": reviewer or m["reviewer"]})
-                m["answers"][str(i)] = body["answer"]
+                if new:
+                    m["answers"][str(i)] = new
+                else:
+                    m["answers"].pop(str(i), None)
             if done and not m["done"]:
                 m["done"] = True
                 lines.append({"at": at, "done": True, "reviewer": reviewer or m["reviewer"]})
@@ -768,7 +809,7 @@ def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None
         for j, p in enumerate(it["parts"])]} for it in fz["items"]]
     has_blue = any(len(e) == 5 for it in items for p in it["parts"] for e in p["blue"])
     return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done), "has_blue": has_blue,
-            "options": [list(o) for o in KIND_OPTIONS], "items": items}
+            "options": [list(o) for o in KIND_OPTIONS], "single": list(NOT_SCORED), "items": items}
 
 
 def _pct(x) -> str:
@@ -852,6 +893,7 @@ unit takes no more answers.</p>
 <h3>By group, across boards</h3>
 <table><tr><th>group</th><th>agreeing (weighted by volume, no bound)</th><th>boards</th><th>pulled</th></tr>{kind_rows}</table>
 <p><b>{e(p['overall']['text'])}</b></p>
+<p>{e(ticks_text(p['ticks']))}</p>
 <p class=muted>{e(_POOL_NOTE)}</p>
 </main></body></html>"""
 
@@ -863,15 +905,18 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
                    f"<td>{_pct(r['agree'] / r['scored'] if r['scored'] else None)}</td><td>{_pct_down(r['lower'])}</td>"
                    f"<td>{r['volume']}</td></tr>" for k, r in t["per_kind"].items()) \
         or "<tr><td colspan=6 class=muted>none</td></tr>"
-    miss = "".join(f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(str(mk['answers'].get(str(it['i']))))}</td></tr>"
+    said = {it["i"]: ticks(mk["answers"].get(str(it["i"]))) for it in fz["items"]}
+    miss = "".join(f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(' + '.join(said[it['i']]))}</td></tr>"
                    for it in fz["items"]
-                   if it.get("expected") is not None and mk["answers"].get(str(it["i"])) not in (None, *NOT_SCORED, it["expected"]))
+                   if it.get("expected") is not None and said[it["i"]] is not None and said[it["i"]][0] not in NOT_SCORED
+                   and it["expected"] not in said[it["i"]])
     other = " · ".join(f"{e(k)} {t[k]}" for k in ("not_with_baby", "wrong_person", "cant_tell", "unanswered"))
     unscored = ", ".join(f"{e(k)} {n}" for k, n in t["unscored_kinds"].items()) or "none"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
 <body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
 <p><b>{e(t['overall']['text'])}</b></p>
+<p>{e(ticks_text(t['ticks']))}</p>
 <p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
 <h3>What became of the day</h3>
 <table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
@@ -879,7 +924,7 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
 <table><tr><th>group</th><th>agree</th><th>scored</th><th>share agreeing</th><th>at least (97.5 %, rounded down)</th><th>pulled that day</th></tr>{body}</table>
 <p class=muted>{e(_UNIT_NOTE)}</p>
 <p class=muted>Not scored or counted apart: {other} · activity names this check does not score: {e(unscored)}.
-"Not with the baby" counts against the system.</p>
+"Not with the baby" counts against the system unless the system's name was ticked too.</p>
 <h3>Where the answer differed</h3>
 <table><tr><th>clip</th><th>system said</th><th>reviewer said</th></tr>{miss or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>
 </main></body></html>"""
@@ -907,8 +952,11 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <div class="bar"><a href="/act">← all units</a><b id="title"></b><span id="progress"></span>
 <label class="muted">Your name <input id="reviewer" maxlength="40" style="width:9em"></label><span id="status" class="muted"></span></div>
 <p class="muted">Watch the clip: a red box is drawn around one person. What is that person doing?
+Tick every answer that fits: more than one when what the person does can be read more than one way. Then move on with
+"Next".
 If the box stays on one person, answer by what THAT person is doing, even if someone else is doing the care.
-If the box is empty, loses the person or jumps to someone else, use the answer about the box. Keys: 1–9 and 0 pick an answer, ← → move, space replays.</p>
+If the box is empty, loses the person or jumps to someone else, use the answer about the box ("看不清" and the box answer stand alone). Keys: 1–9 and 0 tick or untick an answer,
+← → move, space replays.</p>
 <p class="muted" id="bluenote" hidden>Where the board lost the person between two <span class="red">red boxes</span>, a
 <span class="blue">blue box</span> may carry on: a computer followed the same person there. Read the red and the blue box as one box.</p>
 <p class="muted" id="donenote" hidden>This unit is marked done: its answers can no longer be changed.</p>
@@ -932,10 +980,10 @@ function P(){ return item().parts[part]; }  // a clip over a recording's end goe
 D.items.forEach(it => it.parts.forEach(p => { p.boxes.sort((a, b) => a[0] - b[0]); p.blue.sort((a, b) => a[0] - b[0]); }));
 if (D.has_blue) $("bluenote").hidden = false;
 D.options.forEach((o, k) => { const b = document.createElement("button"); b.textContent = (k < 9 ? k + 1 : 0) + ". " + o[1]; b.dataset.v = o[0];
-  b.onclick = () => { b.blur(); answer(o[0]); }; $("choices").appendChild(b); });
+  b.onclick = () => { b.blur(); toggle(o[0]); }; $("choices").appendChild(b); });
 [1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
   b.onclick = () => { rate = r; v.playbackRate = r; marks(); }; $("rates").appendChild(b); });
-function marks(){ document.querySelectorAll("#choices button").forEach(b => b.classList.toggle("on", answers[String(item().i)] === b.dataset.v));
+function marks(){ document.querySelectorAll("#choices button").forEach(b => b.classList.toggle("on", (answers[String(item().i)] || []).includes(b.dataset.v)));
   document.querySelectorAll("#rates button").forEach(b => b.classList.toggle("on", Number(b.dataset.r) === rate));
   $("progress").textContent = "Clip " + (cur + 1) + " of " + D.n + " · " + Object.keys(answers).length + " answered"; }
 function begin(){ switching = false; finished = false; $("vnote").hidden = true; const p = P(); v.currentTime = p.clip_from; v.playbackRate = rate;
@@ -985,22 +1033,48 @@ function tick(){ const it = item();
 async function post(body){ const r = await fetch("/act/" + D.night + "/marks", {method: "POST",
     headers: {"Content-Type": "application/json", "X-Review": "1"}, body: JSON.stringify(Object.assign({reviewer: $("reviewer").value}, body))});
   if (!r.ok) throw new Error(await r.text()); return r.json(); }
-async function answer(key){ if (D.done) return; if (!loaded) { status("Still loading saved answers…", true); return; }
-  const k = String(item().i), before = answers[k]; answers[k] = key; marks();
-  try { await post({i: item().i, answer: key}); status("Saved"); }
-  catch (e) { if (before === undefined) delete answers[k]; else answers[k] = before; marks(); status("Not saved: " + e.message, true); return; }
-  if (cur < D.n - 1) { cur++; load(); } }
+// A clip's answer is the set ticked for it; each change saves the whole set. Saves go one at a time, in order: two quick
+// ticks must not reach the server the wrong way round and leave a set the reviewer did not pick. Once the last pending save
+// has answered, the page shows what the server holds (after a failure, it asks for it again, and takes the reply only if
+// no tick was made meanwhile). A clip whose last save failed stays named in the status line until a save of it succeeds,
+// and the unit cannot be marked done before then.
+let chain = Promise.resolve(), pending = 0, closing = false;
+const unsaved = new Set();
+function saveState(err){ if (!unsaved.size) return status("Saved");
+  status("Not saved" + (err ? " (" + err + ")" : "") + ": clip " + [...unsaved].sort((a, b) => a - b).map(i => i + 1).join(", ") +
+    " shows what was saved before. Check it and answer again.", true); }
+async function resync(){ try { const r = await fetch("/act/" + D.night + "/marks"); const m = await r.json();
+    if (pending === 0) { answers = m.answers || {}; marks(); } }
+  catch (e) { status("Not saved, and the saved answers could not be read: reload the page", true); } }
+function save(i, set){ pending++;
+  chain = chain.then(() => post({i: i, answer: set})).then(
+    m => { unsaved.delete(i); saveState(); if (--pending === 0) { answers = m.answers || {}; marks(); } },
+    async e => { unsaved.add(i); saveState(e.message); if (--pending === 0) await resync(); }); }
+function toggle(key){ if (D.done) return; if (!loaded) { status("Still loading saved answers…", true); return; }
+  if (closing) { status("Marking this unit done: its answers can no longer be changed", true); return; }
+  const k = String(item().i), before = answers[k] || [];
+  let set;
+  if (before.includes(key)) set = before.filter(x => x !== key);         // untick
+  else if (D.single.includes(key)) set = [key];                          // can't tell / the box answer: alone
+  else set = before.filter(x => !D.single.includes(x)).concat([key]);    // an activity clears them
+  set = D.options.map(o => o[0]).filter(x => set.includes(x));           // the buttons' order
+  if (set.length) answers[k] = set; else delete answers[k];
+  marks(); save(item().i, set); }
 $("prev").onclick = () => { if (cur > 0) { cur--; load(); } };
 $("next").onclick = () => { if (cur < D.n - 1) { cur++; load(); } };
-$("done").onclick = async () => { const left = D.n - Object.keys(answers).length;
-  if (left && !confirm(left + " clip(s) have no answer. Mark this unit done anyway? It takes no more answers after that.")) return;
-  try { await post({done: true}); location.href = "/act"; } catch (e) { status("Not saved: " + e.message, true); } };
+$("done").onclick = async () => { if (closing) return; closing = true;   // no tick from here on: it would arrive after done
+  await chain;                                                                 // the ticks before it, saved or failed
+  if (unsaved.size) { closing = false; return saveState(); }                  // never closed over a change that did not save
+  const left = D.n - Object.keys(answers).length;
+  if (left && !confirm(left + " clip(s) have no answer. Mark this unit done anyway? It takes no more answers after that.")) {
+    closing = false; return; }
+  try { await post({done: true}); location.href = "/act"; } catch (e) { closing = false; status("Not saved: " + e.message, true); } };
 $("reviewer").onchange = () => { try { localStorage.setItem("reviewer", $("reviewer").value); } catch (e) {} };
 try { $("reviewer").value = localStorage.getItem("reviewer") || ""; } catch (e) {}
 document.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT") return; const k = ev.key;
   if (k === "ArrowLeft") return $("prev").onclick(); if (k === "ArrowRight") return $("next").onclick();
   if (k === " ") { ev.preventDefault(); return replay(); }
-  if (/^[0-9]$/.test(k)) { const o = D.options[k === "0" ? 9 : Number(k) - 1]; if (o) answer(o[0]); } });
+  if (/^[0-9]$/.test(k)) { const o = D.options[k === "0" ? 9 : Number(k) - 1]; if (o) toggle(o[0]); } });
 fetch("/act/" + D.night + "/marks").then(r => r.json()).then(m => { answers = m.answers || {}; if (!$("reviewer").value) $("reviewer").value = m.reviewer || "";
   loaded = true; const first = D.items.findIndex(it => !(String(it.i) in answers)); cur = first < 0 ? 0 : first; load();
   })
