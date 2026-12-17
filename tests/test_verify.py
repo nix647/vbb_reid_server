@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -16,10 +17,11 @@ import pytest
 from helpers import FACE_ID, sighting, write_export
 from vbb_reid_server.data import Export, Person, load_export
 from vbb_reid_server.decide import Thresholds
+from vbb_reid_server.metrics import cp_lower
 from vbb_reid_server.pipeline import Workspace
 from vbb_reid_server.shadow import LABEL_FIELDS, shadow_run
-from vbb_reid_server.verify import (IMAGE_PREFIX, Store, build_night, index_html, make_handler, night_html,
-                                    page_data, pick_references, score_night)
+from vbb_reid_server.verify import (IMAGE_PREFIX, NIGHTS_SHOWN, WRONG_PER_PAGE, Store, _wrong_page_number, build_night,
+                                    index_html, make_handler, night_html, page_data, pick_references, score_night)
 
 URL = IMAGE_PREFIX + "x/{}.jpg"
 
@@ -216,10 +218,13 @@ def test_pictures_come_only_from_the_frozen_links(server):
 def test_results_show_only_after_done(server):
     base, night, root, _ = server
     _post(base, night, {"answers": {"0": "H1", "1": "H1", "2": "cant_tell"}})
-    assert "shown when done" in _req(f"{base}/")[1].decode()
+    page = _req(f"{base}/")[1].decode()
+    assert "shown when done" in page and "<p class=muted>no finished nights yet</p>" in page and "% right" not in page
     _post(base, night, {"answers": {"0": "H1", "1": "H1", "2": "cant_tell"}, "submitted": True})
     page = _req(f"{base}/")[1].decode()
     assert "1 right" in page and "1 wrong" in page and "1 can't tell" in page
+    assert "<span class=ok>1 right</span> · <span class=bad>1 wrong</span> · 50.0% right · at least " in page
+    assert "no finished nights yet</p>" not in page
 
 
 def test_scoring():
@@ -391,3 +396,206 @@ def test_verify_serve_passes_the_bind_address(tmp_path, monkeypatch):
     main(["verify-serve", "--root", str(tmp_path), "--port", "8771", "--bind", "192.168.0.107"])
     main(["verify-serve", "--root", str(tmp_path)])
     assert calls == [(tmp_path, 8771, {"bind": "192.168.0.107"}), (tmp_path, 8770, {"bind": "127.0.0.1"})]
+
+
+# --- the list page's layout (owner 2026-12-17): to-do cards, one results line, older nights folded, wrong names paged ---
+
+def _listed_night(root, night, answers, done=True):
+    """A night drawn from made-up ids: one picture per answer, each one the machine's pA ('H1'), so the answer "H1" is
+    right, "H2" is wrong and "cant_tell" is neither. ``done=False`` leaves it unsubmitted."""
+    d = Path(root) / night
+    d.mkdir(parents=True)
+    items = [{"sighting_id": f"{night}-{i}", "url": URL.format(f"{night}-{i}"), "person_id": "pA", "via": "face",
+              "face_sim": "0.9", "body_sim": ""} for i in range(len(answers))]
+    people = [{"person_id": "pA", "key": "H1", "name": "", "photos": []}, {"person_id": "pB", "key": "H2", "name": "", "photos": []}]
+    (d / "frozen.json").write_text(json.dumps({"facility_id": "3", "day": night.split("_", 1)[1], "pool": len(items),
+                                               "items": items, "people": people}))
+    (d / "marks.json").write_text(json.dumps({"answers": {str(i): a for i, a in enumerate(answers)}, "submitted": done,
+                                              "reviewer": ""}))
+
+
+def _served_list(root):
+    from http.server import ThreadingHTTPServer
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Store(root)))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def _wrong_pictures(page):
+    """The (night, picture number) of each wrong-name row on the page, in the order shown."""
+    return [(n, int(i)) for n, i in re.findall(r"<img class=zoomable[^>]* src='/img/([^/]+)/(\d+)'", page)]
+
+
+@pytest.fixture
+def wrong_45(tmp_path):
+    """45 wrong names over two finished nights: 25 on the newer night, 20 on the older one."""
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-05", ["H2"] * 20)
+    _listed_night(root, "3_2026-11-06", ["H2"] * 25)
+    httpd, base = _served_list(root)
+    yield root, base
+    httpd.shutdown()
+
+
+def _all_wrong_in_order():
+    return [("3_2026-11-06", i) for i in range(25)] + [("3_2026-11-05", i) for i in range(20)]
+
+
+def test_45_wrong_names_page_1_has_20_rows_the_newest_first_and_no_newer_link(wrong_45):
+    root, _ = wrong_45
+    page = index_html(Store(root))
+    assert _wrong_pictures(page) == _all_wrong_in_order()[:20]
+    assert "← newer" not in page and "older →" in page and "href='/?wrong=2#wrong'" in page
+    assert page.count("page 1 of 3") == 2  # a pager above the table and one below
+
+
+def test_45_wrong_names_page_3_has_the_last_5_rows_and_no_older_link(wrong_45):
+    root, _ = wrong_45
+    page = index_html(Store(root), wrong_page=3)
+    assert _wrong_pictures(page) == _all_wrong_in_order()[40:]
+    assert "older →" not in page and "← newer" in page and "href='/?wrong=2#wrong'" in page
+    assert page.count("page 3 of 3") == 2
+
+
+def test_45_wrong_names_page_2_has_rows_21_to_40_in_the_order_of_the_list(wrong_45):
+    root, base = wrong_45
+    for page in (index_html(Store(root), wrong_page=2), _req(f"{base}/?wrong=2")[1].decode()):
+        assert _wrong_pictures(page) == _all_wrong_in_order()[20:40]
+        assert "href='/?wrong=1#wrong'" in page and "href='/?wrong=3#wrong'" in page
+
+
+@pytest.mark.parametrize("query,page_no", [("wrong=abc", 1), ("wrong=0", 1), ("wrong=-3", 1), ("wrong=", 1), ("wrong=1_0", 1),
+                                           ("wrong=%2B2", 1), ("wrong=2.0", 1), ("wrong=99", 3), ("wrong=" + "9" * 5000, 3),
+                                           ("wrong=2&wrong=3", 2), ("x=1&wrong=3&y=2", 3), ("x=1", 1)])
+def test_the_wrong_query_picks_the_page_and_anything_that_is_not_a_page_number_gives_page_1(wrong_45, query, page_no):
+    _, base = wrong_45
+    code, body = _req(f"{base}/?{query}")
+    page = body.decode()
+    assert code == 200 and page.count(f"page {page_no} of 3") == 2
+    assert _wrong_pictures(page) == _all_wrong_in_order()[(page_no - 1) * 20:page_no * 20]
+
+
+@pytest.mark.parametrize("text,number", [("", 1), ("abc", 1), ("0", 1), ("-3", 1), ("-0", 1), ("1_0", 1), (" 2", 1), ("２", 1),
+                                         ("2", 2), ("007", 7), ("0" * 5000 + "5", 5), ("9" * 5000, 10 ** 12 - 1)])
+def test_the_wrong_page_number_is_plain_digits_or_1(text, number):
+    assert _wrong_page_number(text) == number
+
+
+def test_the_wrong_names_heading_shows_the_total_of_all_pages(wrong_45):
+    root, _ = wrong_45
+    for k in (1, 2, 3):
+        assert "<h3 id=wrong>Wrong names (45)</h3>" in index_html(Store(root), wrong_page=k)
+
+
+def test_wrong_names_that_fit_on_one_page_have_no_pager_and_one_more_makes_a_second_page(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["H2"] * WRONG_PER_PAGE)
+    page = index_html(Store(root), wrong_page=7)  # a page number past the end of a one-page list is page 1
+    assert len(_wrong_pictures(page)) == WRONG_PER_PAGE and "<h3 id=wrong>Wrong names (20)</h3>" in page
+    tail = page.split("<h3 id=wrong>")[1]
+    assert "newer" not in tail and "older" not in tail and " of " not in tail
+    root2 = tmp_path / "verify2"
+    _listed_night(root2, "3_2026-11-06", ["H2"] * (WRONG_PER_PAGE + 1))
+    page = index_html(Store(root2))
+    assert len(_wrong_pictures(page)) == WRONG_PER_PAGE and page.count("page 1 of 2") == 2
+
+
+def test_no_wrong_names_shows_the_none_row_and_no_pager(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["H1", "cant_tell"])
+    page = index_html(Store(root))
+    assert "<h3 id=wrong>Wrong names (0)</h3>" in page and "<tr><td class=muted>none</td></tr>" in page
+    tail = page.split("<h3 id=wrong>")[1]
+    assert _wrong_pictures(page) == [] and "page 1 of" not in tail and "newer" not in tail and "older" not in tail
+
+
+def test_a_wrong_name_row_links_its_day_to_the_night_and_loads_its_picture_lazily(wrong_45):
+    root, _ = wrong_45
+    page = index_html(Store(root))
+    assert "<td><a href='/n/3_2026-11-06'>2026-11-06</a></td><td><img class=zoomable loading=lazy alt='2026-11-06' " \
+           "src='/img/3_2026-11-06/0' " in page
+
+
+def test_every_picture_of_the_list_page_but_the_enlarged_view_loads_lazily(wrong_45):
+    root, _ = wrong_45
+    imgs = [t for t in re.findall(r"<img [^>]*>", index_html(Store(root))) if 'id="zimg"' not in t]
+    assert len(imgs) == WRONG_PER_PAGE and all("loading=lazy" in t for t in imgs)
+
+
+def test_16_nights_show_14_in_the_main_table_and_the_2_oldest_under_older_nights(tmp_path):
+    root = tmp_path / "verify"
+    for d in range(1, 17):
+        _listed_night(root, f"3_2026-11-{d:02d}", ["H1"], done=False)
+    assert NIGHTS_SHOWN == 14
+    page = index_html(Store(root))
+    main, rest = page.split("<details><summary>2 older night(s)</summary>")
+    main = main.split("<h3>Nights</h3>")[1]
+    older = rest.split("</details>")[0]
+    row = r"<tr><td><a href='/n/3_2026-11-(\d\d)'>"
+    assert re.findall(row, main) == [f"{d:02d}" for d in range(16, 2, -1)]  # 16 .. 03, newest first
+    assert re.findall(row, older) == ["02", "01"] and "<th>night</th>" in older and "<th>reviewer</th>" in older
+
+
+def test_14_nights_or_fewer_have_no_older_nights_fold(tmp_path):
+    root = tmp_path / "verify"
+    for d in range(1, 15):
+        _listed_night(root, f"3_2026-11-{d:02d}", ["H1"], done=False)
+    page = index_html(Store(root))
+    assert "older night(s)" not in page and len(re.findall(r"<tr><td><a href='/n/3_2026-11-", page)) == 14
+
+
+def test_the_nights_card_counts_the_unfinished_nights_and_links_the_newest_of_them(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["H1"])
+    _listed_night(root, "3_2026-11-05", ["H1"], done=False)
+    _listed_night(root, "3_2026-11-04", ["H1"], done=False)
+    _listed_night(root, "3_2026-11-03", ["H1"])
+    page = index_html(Store(root))
+    assert "<a class=card href='/n/3_2026-11-05'><b class=num>2</b> night(s) to check</a>" in page
+    assert "nights to check: all done" not in page
+
+
+def test_the_nights_card_says_all_done_without_a_link_when_every_night_is_submitted(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["H1"])
+    _listed_night(root, "3_2026-11-05", ["H1"])
+    page = index_html(Store(root))
+    assert "<div class=card><b class=num>0</b> nights to check: all done</div>" in page
+    assert "<a class=card href='/n/" not in page
+
+
+def test_with_no_nights_there_is_no_nights_card_but_the_correction_list_card_stays(tmp_path):
+    (tmp_path / "verify").mkdir()
+    page = index_html(Store(tmp_path / "verify"))
+    assert "night(s) to check" not in page and "nights to check" not in page and "<a class=card href='/fix'><b class=num>0</b> picture(s) to review</a>" in page
+
+
+def test_the_results_line_adds_up_right_and_wrong_over_every_finished_night(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-04", ["H1", "H1", "H1", "H2"])  # 3 right 1 wrong
+    _listed_night(root, "3_2026-11-05", ["H1", "H2", "H2", "cant_tell"])  # 1 right 2 wrong, 1 can't tell
+    _listed_night(root, "3_2026-11-06", ["H1", "H1", "H1", "H1"], done=False)  # not finished: not counted
+    page = index_html(Store(root))
+    assert (f"<p><span class=ok>4 right</span> · <span class=bad>3 wrong</span> · {4 / 7:.1%} right · "
+            f"at least {cp_lower(4, 7):.1%}</p>") in page
+
+
+def test_the_results_line_with_only_cant_tell_answers_has_no_percentages(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["cant_tell"])
+    page = index_html(Store(root))
+    assert "<p><span class=ok>0 right</span> · <span class=bad>0 wrong</span></p>" in page
+    assert "no finished nights yet</p>" not in page
+
+
+def test_the_list_page_keeps_its_parts_in_order_and_the_footnote_moves_into_how_it_works(tmp_path):
+    root = tmp_path / "verify"
+    _listed_night(root, "3_2026-11-06", ["H1", "H2"])
+    page = index_html(Store(root))
+    marks = ["<h2>Nightly name check</h2>", "<summary>How it works</summary>", '"At least" is the one-sided 97.5 %',
+             "</details>", "<h3>To do</h3>", "<h3>Results</h3>", "<summary>By how the name was made, and by person</summary>",
+             "<h4>All finished nights, by how the name was made</h4>", "<h4>By the person the machine named</h4>",
+             "<h3>Nights</h3>", "<h3 id=wrong>Wrong names (1)</h3>"]
+    at = [page.index(m) for m in marks]
+    assert at == sorted(at)
+    assert page.count('"At least" is the one-sided') == 1  # the footnote left the bottom

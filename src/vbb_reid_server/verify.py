@@ -53,6 +53,7 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -455,9 +456,11 @@ def _direct_opener():
 class Store:
     def __init__(self, root: Path, fetch=None, open_video=None, follow_dir=None):
         from .act import ActStore  # imported late: act.py imports this module
+        from .newpeople_page import NewPeople  # likewise
         self.root = Path(root)
         self.fetch = fetch or (lambda url: _direct_opener().open(url, timeout=15).read())
         self.act = ActStore(self.root, open_video)  # the activity check's nights, under <root>/act
+        self.new = NewPeople(self)  # the possible-unregistered-people preview, under <root>/newpeople
         self.follow = None  # the gap check (follow_check.py): only with a private folder named, outside the root
         if follow_dir is not None:
             from .follow_check import FollowStore
@@ -770,7 +773,8 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                 return self._send(403, b"loopback only", "text/plain")
             parts = [p for p in self.path.split("?")[0].split("/") if p]
             if not parts:
-                return self._send(200, index_html(store).encode(), "text/html; charset=utf-8")
+                wrong = urllib.parse.parse_qs(self.path.partition("?")[2]).get("wrong", [""])[0]
+                return self._send(200, index_html(store, _wrong_page_number(wrong)).encode(), "text/html; charset=utf-8")
             if parts[0] == "act":  # the activity check (act.py)
                 from .act import handle_get
                 return handle_get(self, store.act, parts)
@@ -779,6 +783,9 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                     return self._send(404, b"not found", "text/plain")
                 from .follow_check import handle_get as follow_get
                 return follow_get(self, store.follow, parts)
+            if parts[0] == "new":  # the possible-unregistered-people preview (newpeople_page.py)
+                from .newpeople_page import handle_get as new_get
+                return new_get(self, store.new, parts)
             if parts[0] == "n" and len(parts) in (2, 3):
                 fz = store.frozen(parts[1])
                 if fz is None:
@@ -826,6 +833,9 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                     return self._send(404, b"not found", "text/plain")
                 from .follow_check import handle_post as follow_post
                 return follow_post(self, store.follow, parts)
+            if parts == ["new", "marks"]:  # one group's answers (newpeople_page.py)
+                from .newpeople_page import handle_post as new_post
+                return new_post(self, store.new, parts)
             if len(parts) == 3 and parts[0] == "fix" and parts[1] == "p" and _ID_RE.match(parts[2]):
                 size = int(self.headers.get("Content-Length") or 0)
                 if size > MAX_POST:
@@ -890,8 +900,14 @@ a{color:var(--accent)}
 img.unconf{outline:3px solid var(--warn);outline-offset:1px}.unconf-note{color:var(--warn);font-size:12px;white-space:nowrap}
 </style>"""
 
+# The texts the enlarged view and the reference rows draw. A page may set ``window.ZOOM_TEXT`` (some or all of these keys,
+# in another language) in a script placed before the enlarged view; a page that does not set it shows these English texts.
+ZOOM_TEXT_EN = {"note": "board's name, not confirmed", "removed": "removed: not this person",
+                "none_left": "no reference pictures left", "hide": "hide removed", "show": "{n} removed · show",
+                "close": "Close (Esc)", "failed": " · the picture did not load"}
+
 # The enlarged view, shared by every page; it must come before a page's own script, which calls it. A page's script
-# must not declare NOTE, Z, zoom, unzoom, refRow, zoomRef, nameBox or nameButton again (one global scope: a second
+# must not declare NOTE, Z, ZT, zoom, unzoom, refRow, zoomRef, nameBox or nameButton again (one global scope: a second
 # const is an error).
 _ZOOM = """<style>
 .zoom{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.9);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:8px;cursor:zoom-out}
@@ -909,7 +925,8 @@ img.removed{opacity:.35;outline:3px dashed var(--bad);outline-offset:1px}
 <div class="zoom" id="zoom" hidden><img id="zimg" alt="enlarged picture"><div class="zbar"><span id="zcap"></span>
 <span id="zact"></span><button id="zclose">Close (Esc)</button></div></div>
 <script>
-const NOTE = "board's name, not confirmed";  // a reference picture the board named: nobody checked it
+const ZT = Object.assign({}, """ + json.dumps(ZOOM_TEXT_EN, ensure_ascii=False) + """, window.ZOOM_TEXT || {});
+const NOTE = ZT.note;  // a reference picture the board named: nobody checked it
 const Z = {open: false};
 // The previous picture is cleared first, and the buttons wait for this one: a browser keeps showing the old picture
 // until the new one loads, and nobody may act on a picture they never saw.
@@ -917,10 +934,11 @@ function zoom(src, cap, extra){ const im = document.getElementById("zimg"), c = 
   const buttons = extra ? (extra.tagName === "BUTTON" ? [extra] : [...extra.querySelectorAll("button")]) : [];
   buttons.forEach(b => b.disabled = true); im.removeAttribute("src"); im.style.visibility = "hidden"; c.textContent = cap || "";
   im.onload = () => { im.style.visibility = ""; buttons.forEach(b => b.disabled = false); };
-  im.onerror = () => { c.textContent = (cap || "") + " · the picture did not load"; };
+  im.onerror = () => { c.textContent = (cap || "") + ZT.failed; };
   im.src = src; document.getElementById("zact").replaceChildren(...(extra ? [extra] : []));
   document.getElementById("zoom").hidden = false; Z.open = true; document.getElementById("zclose").focus(); }  // focus: Enter must not press a button behind
 function unzoom(){ document.getElementById("zoom").hidden = true; Z.open = false; }
+document.getElementById("zclose").textContent = ZT.close;
 document.getElementById("zclose").onclick = unzoom;
 document.getElementById("zoom").addEventListener("click", ev => { if (!ev.target.closest(".zbar")) unzoom(); });  // not a button
 document.addEventListener("keydown", ev => { if (Z.open && ev.key === "Escape") unzoom(); });
@@ -931,7 +949,7 @@ function refRow(row, p, src, shown, toggle, onPick){ const gone = p.removed || [
   for (let j = 0; j < p.photos; j++) { const out = gone.includes(j); if (out && !shown) continue;
     const im = document.createElement("img"); im.loading = "lazy"; im.alt = "reference picture"; im.src = src(j);
     if (unconf.includes(j)) { im.className = "unconf"; im.title = NOTE; }
-    if (out) { im.classList.add("removed"); im.title = "removed: not this person"; }
+    if (out) { im.classList.add("removed"); im.title = ZT.removed; }
     im.onclick = ev => { ev.stopPropagation(); onPick(j); };
     const fig = document.createElement("span"); fig.className = "rp"; fig.appendChild(im);  // the date it was taken, under it
     const d = (p.days || [])[j];
@@ -940,9 +958,9 @@ function refRow(row, p, src, shown, toggle, onPick){ const gone = p.removed || [
     row.appendChild(fig); }
   const note = (cls, text) => { const n = document.createElement("span"); n.className = cls; n.textContent = text; row.appendChild(n); };
   if (unconf.some(j => !gone.includes(j))) note("unconf-note", NOTE);
-  if (gone.length >= p.photos) note("muted", "no reference pictures left");
+  if (gone.length >= p.photos) note("muted", ZT.none_left);
   if (gone.length) { const t = document.createElement("button"); t.className = "linkish";
-    t.textContent = shown ? "hide removed" : gone.length + " removed · show"; t.onclick = ev => { ev.stopPropagation(); toggle(!shown); };
+    t.textContent = shown ? ZT.hide : ZT.show.replace("{n}", gone.length); t.onclick = ev => { ev.stopPropagation(); toggle(!shown); };
     row.appendChild(t); } }
 // Reference picture j of p, enlarged, with the way to remove it from p's references or put it back. post(change)
 // -> a fetch promise answering {removed: [...]}; redraw() repaints the page's rows.
@@ -982,17 +1000,44 @@ def _pct(x):
     return "" if x is None else f"{x:.1%}"
 
 
-def index_html(store: Store) -> str:
+NIGHTS_SHOWN = 14  # nights in the list page's main table: the older ones are folded away
+WRONG_PER_PAGE = 20  # wrong names on one page of the list page's paged table
+
+_INDEX_STYLE = """<style>
+h3{margin:18px 0 6px}details{margin:8px 0}summary{cursor:pointer}
+.todo{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0}
+.card{display:block;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:10px 14px;min-width:190px;text-decoration:none;color:var(--fg)}
+a.card:hover{border-color:var(--accent)}
+.num{display:block;font-size:24px}
+.pager{margin:6px 0}
+</style>"""
+
+
+def _wrong_page_number(text: str) -> int:
+    """The page number a ``?wrong=`` value asks for: plain digits, else 1. Anything that is not plain digits (a sign, a
+    ``1_0``, a space) is 1, and so is 0; a number of any length is read without overflowing (a page past the end is
+    the last page: :func:`index_html` clamps)."""
+    m = re.fullmatch(r"(-?)([0-9]+)", text)
+    if m is None or m.group(1):
+        return 1
+    return max(1, int(m.group(2).lstrip("0")[:12] or "0"))
+
+
+def index_html(store: Store, wrong_page: int = 1) -> str:
     e = html.escape
     rows, tot_via, tot_person, wrong_rows = [], defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0]), []
     typed, merged = store.names(), store.merged()
     names = {}  # person_id -> label
     answer_label: dict[tuple[str, str], str] = {}  # (night, key) -> the label of the person that answer names
+    to_check: list[str] = []  # the nights not yet submitted, newest first (store.nights() is)
+    finished = 0  # nights submitted
     for night in store.nights():
         fz, mk = store.frozen(night), store.marks(night)
         names.update({p["person_id"]: person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         answer_label.update({(night, p["key"]): person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         done = bool(mk.get("submitted"))
+        if not done:
+            to_check.append(night)
         sc = score_night(fz, mk, merged) if done else None
         state = "done" if done else (f"{len(mk.get('answers') or {})} of {len(fz['items'])} answered" if mk.get("answers") else "not started")
         res = (f"<span class=ok>{sc['right']} right</span> · <span class=bad>{sc['wrong']} wrong</span> · "
@@ -1001,6 +1046,7 @@ def index_html(store: Store) -> str:
                     f"<td>{sum(1 for it in fz['items'] if it.get('kind') != 'check')}</td><td>{e(state)}</td><td>{res}</td>"
                     f"<td class=muted>{e(mk.get('reviewer') or '')}</td></tr>")
         if sc:
+            finished += 1
             for v, (r, w) in sc["per_via"].items():
                 tot_via[v][0] += r
                 tot_via[v][1] += w
@@ -1019,12 +1065,36 @@ def index_html(store: Store) -> str:
         return "".join(out) or "<tr><td colspan=5 class=muted>no finished nights yet</td></tr>"
 
     head = "<tr><th>{}</th><th>right</th><th>wrong</th><th>share right</th><th>at least (97.5 %)</th></tr>"
+    nights_head = "<tr><th>night</th><th>new names</th><th>sample</th><th>status</th><th>result</th><th>reviewer</th></tr>"
+    older = rows[NIGHTS_SHOWN:]
+    older_html = (f"<details><summary>{len(older)} older night(s)</summary><table>{nights_head}{''.join(older)}</table>"
+                  f"</details>") if older else ""
+
+    # the one results line over every finished night: the "by how the name was made" totals, summed
+    right, wrong = sum(r for r, _ in tot_via.values()), sum(w for _, w in tot_via.values())
+    if not finished:
+        results_line = "<p class=muted>no finished nights yet</p>"
+    else:
+        share = (f" · {_pct(right / (right + wrong))} right · at least {_pct(cp_lower(right, right + wrong))}"
+                 if right + wrong else "")
+        results_line = f"<p><span class=ok>{right} right</span> · <span class=bad>{wrong} wrong</span>{share}</p>"
+
+    pages = max(1, -(-len(wrong_rows) // WRONG_PER_PAGE))
+    page = min(max(wrong_page, 1), pages)
+    shown = wrong_rows[(page - 1) * WRONG_PER_PAGE:page * WRONG_PER_PAGE]
     wrong_html = "".join(
-        f"<tr><td>{e(day)}</td><td><img class=zoomable alt='{e(day)}' src='/img/{e(night)}/{x['i']}' style='height:120px'></td>"
+        f"<tr><td><a href='/n/{e(night)}'>{e(day)}</a></td><td><img class=zoomable loading=lazy alt='{e(day)}' "
+        f"src='/img/{e(night)}/{x['i']}' style='height:120px'></td>"
         f"<td>machine: {e(names.get(x['machine'], x['machine'][-6:]))}<br>answer: "
         f"{e(answer_label.get((night, x['answer']), x['answer']))}</td>"
         f"<td class=muted>{e(x['via'])} face {e(str(x['face_sim']))} body {e(str(x['body_sim']))}</td></tr>"
-        for night, day, x in wrong_rows) or "<tr><td class=muted>none</td></tr>"
+        for night, day, x in shown) or "<tr><td class=muted>none</td></tr>"
+    pager = ""
+    if pages > 1:
+        newer = f"<a href='/?wrong={page - 1}#wrong'>← newer</a> · " if page > 1 else ""
+        later = f" · <a href='/?wrong={page + 1}#wrong'>older →</a>" if page < pages else ""
+        pager = f"<p class=pager>{newer}page {page} of {pages}{later}</p>"
+
     left = sum(len(v) for v in store.fix_todo().values())
     gone = sum(len(v) for v in store.removed().values())
     gone_html = (f"<p class=muted>{gone} reference picture(s) removed as not showing their person. Open a night to "
@@ -1032,19 +1102,34 @@ def index_html(store: Store) -> str:
     names_err = store.names_error()
     if names_err:  # the pages show keys instead; never a silent loss of the names
         gone_html += f"<p class=bad>{e(names_err)}. Names are not shown until it is fixed.</p>"
+    cards = []
+    if to_check:
+        cards.append(f"<a class=card href='/n/{e(to_check[0])}'><b class=num>{len(to_check)}</b> night(s) to check</a>")
+    elif rows:
+        cards.append("<div class=card><b class=num>0</b> nights to check: all done</div>")
+    cards.append(f"<a class=card href='/fix'><b class=num>{left}</b> picture(s) to review</a>")
+    cards.append(store.new.index_line())
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Nightly name check</title>{_STYLE}</head>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Nightly name check</title>{_STYLE}{_INDEX_STYLE}</head>
 <body><main>{_ZOOM}<h2>Nightly name check</h2>
+<p class=muted>A random sample of each night's new names: say who each picture shows, and the page measures how often the machine is right.</p>
+<details><summary>How it works</summary>
 <p class=muted>Each night, a random sample of the new names the machine gave (labels are still hidden in the app):
 it measures how often the machine is right.
 Open a night, say who each picture shows, then press "I'm done". Results appear only after that.
 Click any picture to see it larger.</p>
-<p><a href='/fix'>Correction list</a>: {left} picture(s) to review.</p>{gone_html}
-<table><tr><th>night</th><th>new names</th><th>sample</th><th>status</th><th>result</th><th>reviewer</th></tr>{''.join(rows)}</table>
-<h3>All finished nights, by how the name was made</h3><table>{head.format('via')}{tally(tot_via, lambda k: k)}</table>
-<h3>By the person the machine named</h3><table>{head.format('person')}{tally(tot_person, lambda k: names.get(k, k[-6:]))}</table>
-<h3>Wrong names</h3><table>{wrong_html}</table>
 <p class=muted>"At least" is the one-sided 97.5 % lower bound: with 0 wrong it reaches 98 % only after 183 answers.</p>
+</details>
+<h3>To do</h3>
+<div class=todo>{''.join(cards)}</div>{gone_html}
+<h3>Results</h3>{results_line}
+<details><summary>By how the name was made, and by person</summary>
+<h4>All finished nights, by how the name was made</h4><table>{head.format('via')}{tally(tot_via, lambda k: k)}</table>
+<h4>By the person the machine named</h4><table>{head.format('person')}{tally(tot_person, lambda k: names.get(k, k[-6:]))}</table>
+</details>
+<h3>Nights</h3>
+<table>{nights_head}{''.join(rows[:NIGHTS_SHOWN])}</table>{older_html}
+<h3 id=wrong>Wrong names ({len(wrong_rows)})</h3>{pager}<table>{wrong_html}</table>{pager}
 </main></body></html>"""
 
 

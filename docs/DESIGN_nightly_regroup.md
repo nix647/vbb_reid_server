@@ -520,9 +520,197 @@ activated, as now.
 
 ## What this does not do yet
 
-- Suggesting a new person from a tight group of unnamed pictures.
+- Naming a new person in the nightly run (the preview below only finds them).
 - Using "two people in one frame are different people".
 - Earlier nights for clothes (clothes change from day to day).
+
+## New people (preview, #149)
+
+Owner, 2026-12-16 (#149): "go ahead build the preview page. Possibly for office-linaro sightings first, or both
+together". **Preview only**: nothing here runs nightly, changes a label or is sent to the backend. The sorter names a
+picture only when it clearly fits one listed person's group, so most pictures stay unnamed. This module looks for the
+people among them who are not on the list.
+
+**Why these rules.** Measured on DHW 2026-12-11..14: of the clearest unnamed faces, 56-73% look no more like a listed
+person than a stranger would. A first attempt linked any two alike pictures (single linkage) and chained hundreds of
+people into one blob (the known "unrecognizable faces cluster" effect). What held up: only the clearest faces that
+clearly are not a listed person; average linkage (no chaining) at a bar only 1 in 1,000 pairs of different listed
+people exceed; then comparing pictures with whole groups (a person's own pictures score 0.62-0.78 against their group,
+other people's 0.21-0.54), pooled over several nights.
+
+Module `src/vbb_reid_server/newpeople.py`, pure functions like `regroup.py`: numpy only, no file or network access,
+no randomness, no import from the rest of the package, and the same faces in any order give the same answer.
+`tests/test_newpeople.py` builds its own synthetic vectors.
+
+```python
+@dataclass(frozen=True)
+class Face:
+    sid: str
+    day: str
+    vec: object                  # the face vector (any numeric 1-D array-like); scaled to length 1 inside
+    quality: float | None        # how clear the face is (raw feature norm); None / nan / not finite = unknown
+    listed: str | None = None    # the listed person the nightly labeler named this picture BY FACE, else None
+    named: bool = False          # the labeler gave it any name (face or clothes)
+    human: bool = False          # it carries a human overlay of any kind
+    confirmed: str | None = None # the listed person staff confirmed it as: used only for the leak count (N9)
+    did: str = ""                # camera board
+    track: int | None = None     # the board's track
+    ts: int = 0                  # capture time, ms
+
+@dataclass(frozen=True)
+class Params:
+    clear_share: float = 1 / 3   # the clearest share of a night's faces that may start a group
+    stranger_q: float = 0.95     # gate: this quantile of "a listed person's picture against the nearest OTHER one"
+    pair_fmr: float = 0.001      # pair bar: only this share of pairs of different listed people is more alike
+    join_q: float = 0.10         # join bar: this quantile of "a listed person's picture against their own group"
+    min_group: int = 5           # pictures a group needs
+    min_listed: int = 5          # clear pictures a listed person needs in a night to count
+    min_pairs: int = 30          # pairs of different listed people a night needs to set its pair bar
+    same_moment_ms: int = 1000   # two pictures this close in time on one camera in different tracks are two people
+    max_seeds: int = 6000        # at most this many candidates are grouped (the clearest are kept)
+    piece_size: int = 8          # pictures in the sets the merge bar is measured on (N10)
+    merge_same_q: float = 0.05   # merge bar: halfway between the highest "different people" and this quantile of "same"
+
+@dataclass(frozen=True)
+class NightBars:
+    day: str
+    status: str                  # "used" | "no_listed" | "no_pairs"
+    faces: int                   # usable faces of the day
+    clear: int
+    listed_people: int           # listed people with min_listed clear pictures
+    candidates: int
+    gate: float | None
+    pair: float | None
+    join: float | None
+
+@dataclass(frozen=True)
+class Group:
+    seeds: tuple[str, ...]       # sids, clearest first (quality descending, then sid)
+    grown: tuple[str, ...]       # sids that joined afterwards, best score first (then sid)
+    days: tuple[str, ...]        # sorted distinct days over seeds + grown
+    cameras: tuple[str, ...]     # sorted distinct non-empty did over seeds + grown
+    clashes: int                 # N8
+    near: tuple[tuple[int, float], ...]  # (index of another group, likeness of the two centroids), best first
+    pieces: int                  # how many pieces were joined into it (N10); 1 = none
+    listed_like: tuple[tuple[str, float], ...]  # N11: (listed person, likeness) it looks like, best first
+
+@dataclass(frozen=True)
+class Result:
+    groups: tuple[Group, ...]
+    nights: tuple[NightBars, ...]  # in day order
+    pair_bar: float | None         # None when no night was used
+    join_bar: float | None
+    candidates: int                # over all used nights, before max_seeds
+    dropped: int                   # candidates left out by max_seeds
+    leak: tuple[int, int]          # (staff-confirmed listed pictures tested, of which would join a group)
+    merge_bar: float | None = None # N10: the bar pieces are joined at; None when nothing could be joined
+
+def discover(faces: Iterable[Face], params: Params = Params()) -> Result: ...
+```
+
+`Params.__post_init__` raises `ValueError` for `clear_share`, `stranger_q`, `pair_fmr`, `join_q` outside (0, 1),
+`min_group` below 2, and `min_listed`, `min_pairs`, `same_moment_ms`, `max_seeds` below 1; `merge_same_q` outside
+(0, 1) and `piece_size` below 2.
+
+**Rules.**
+
+- N0. **Input.** A vector is usable when it is a 1-D numeric array, every value finite, length above 0 (the rule of
+  `regroup._unit`, copied, not imported). A face with an unusable vector is dropped silently. A repeated `sid` raises
+  `ValueError` (also when one of the two vectors is unusable). Usable vectors of different sizes raise `ValueError`
+  naming one sid. Work is done in sid order. A quality that is None, a bool, not a real number or not finite is
+  unknown.
+- N1. **Clear faces.** Per day: cut = the `1 - clear_share` quantile of that day's known qualities; a face is clear
+  when its quality is known and `>= cut`. A day with no known quality has no clear faces.
+- N2. **Listed people of a day**: the persons with at least `min_listed` faces that are clear and have
+  `listed == person`. Fewer than 2 of them: status `no_listed`; the day gives no candidates, no growth and no leak
+  test.
+- N3. **Bars of a day**, from those people's clear pictures (their "members"). A person's centroid is the sum of
+  their members' unit vectors scaled to length 1.
+  - `own_i`: member i against its own person's centroid WITHOUT itself (skipped when what is left has length ~0).
+  - `other_i`: the highest score of member i against the centroids of the OTHER listed people.
+  - `gate` = the `stranger_q` quantile of `other`; `join` = the `join_q` quantile of `own`.
+  - `pair` = the `1 - pair_fmr` quantile of the dot products of every pair of members of DIFFERENT listed people;
+    fewer than `min_pairs` such pairs: status `no_pairs`, treated like `no_listed`. (A day where every listed
+    person has a single member cannot be scored against its own group either: also `no_listed`.)
+- N4. **Candidates of a used day**: clear, `named` false, `human` false, and its highest score against the day's
+  listed centroids strictly below `gate`.
+- N5. **Grouping.** All used days' candidates together, in sid order. `pair_bar` = the highest `pair` of the used
+  days. More than `max_seeds` candidates: the `max_seeds` clearest are kept (quality descending, then sid) and the
+  rest are counted in `dropped`. Average linkage: one cluster per candidate; repeatedly merge the two clusters with the
+  highest average pairwise likeness (the mean of the dot products of all cross pairs) while that average is
+  `>= pair_bar`. Ties go to the lowest (row, column), a cluster's position being its lowest member. Lance-Williams
+  update on a float64 matrix, `sim(new, k) = (n_i * sim(i, k) + n_j * sim(j, k)) / (n_i + n_j)`. Because every merge
+  has an average at or above the bar, so does every finished cluster's mean over all its pairs: a group cannot chain.
+- N6. **Groups** = clusters with at least `min_group` candidates; their members are the group's seeds. Order: more
+  seeds first, then the lowest sid among the seeds.
+- N7. **Growth** (after N10). `join_bar` = the highest `join` of the used days. A group's centroid = its seeds' unit
+  vectors
+  summed and scaled; grown pictures never enter a centroid. A face of a used day with `named` false, `human` false,
+  not a seed of any group, of ANY clarity (unknown too), whose highest score against its own day's listed centroids is
+  strictly below that day's `gate`, joins the group it scores highest against (ties: the lower group number) when
+  that score is `>= join_bar`. (A candidate that `max_seeds` left out, or that sat in a cluster too small to be a
+  group, can be grown like any other.)
+- N8. **Near and clashes.** `near` of group g: the other groups whose centroid's dot product with g's centroid is
+  `>= join_bar`, best first (then the lower number): the same person, in two pieces. `clashes` of a group: the number
+  of pairs among its seeds and grown pictures with the same non-empty `did`, both tracks not None and different, and
+  capture times less than `same_moment_ms` apart. Two tracks on one camera at one moment are two people, so a group
+  with clashes probably holds more than one.
+- N9. **Leak.** Over faces with `confirmed` not None on used days (any clarity; they carry a human overlay, so they are
+  never a candidate or grown): `tested` = how many; would join = those whose highest listed score is strictly below
+  their day's gate AND whose highest group-centroid score is `>= join_bar`. This is the share of staff-confirmed
+  listed people's pictures that a new group would have taken. No groups: `(tested, 0)`.
+
+- N10. **Join the pieces** (between N6 and N7). The pair bar is strict, so one person comes out in pieces: the
+  groups of N6 are only "pieces". They are joined by comparing their centroids with a bar measured on the listed people.
+  - *Yardstick.* For every used day and every listed person of that day (the members N3 uses, in sid order) cut the
+    members into consecutive sets of `piece_size` (a leftover smaller than `piece_size` is dropped); a set's centroid
+    is its unit vectors' sum scaled to length 1 (a set whose sum has length ~0 is skipped). Over ALL used days
+    together: `same` = the dot products of every pair of sets of the same person (within a day and across days),
+    `diff` = of every pair of sets of different people. With fewer than `min_pairs` values in `same` or in `diff`:
+    `merge_bar = None`. Otherwise `lo` = the higher of `max(diff)` and the highest dot product between two DIFFERENT
+    people's *window centroids* (below), `hi` = the `merge_same_q` quantile of `same`, and
+    `merge_bar = (lo + hi) / 2` when `hi > lo`, else `None` (the two overlap: nothing is joined). The window centroids
+    are in `lo` because averaging more pictures removes noise, so two different people's centroids get MORE alike as
+    groups grow, and centroid linkage compares big joined groups.
+  - *Window centroid of a listed person.* The unit vectors of every face of a used day that is either one of that
+    day's N2/N3 members of that person, or has `confirmed == person` (any clarity; whether or not the person is among
+    the day's listed people), each face once. A person with at least `min_listed` such faces and a sum that does not
+    cancel out has a window centroid (the sum scaled to length 1). `min_pairs` still counts set pairs only.
+  - *Joining.* Centroid linkage, repeated until no two groups' centroids are at or above the bar. Start with every
+    N6 piece as a group (`pieces = 1`). A group's centroid is the sum of ALL its seeds' unit vectors scaled to length 1
+    (a group whose sum has length ~0 never joins). Repeatedly take the pair of groups whose centroids have the highest
+    dot product (ties: the lowest first, then second, position in the current list, which keeps N6 order, a joined
+    group taking the place of its lower member); when that dot product is `>= merge_bar`, join them (seeds = the union,
+    clearest first then sid; `pieces` = the sum) and look again, otherwise stop. A joined group is therefore compared
+    by its own centroid, not by the average of its pieces' centroids: a piece that is just below the bar against
+    each of two joined pieces still joins them when it is at or above the bar against their joined centroid.
+    Without a `merge_bar` every piece is a group with `pieces == 1`.
+  - The groups are then ordered by the N6 rule again; N7, N8 and N9 work on the joined groups, with centroids made
+    from the joined seeds. `Result.merge_bar` reports the bar.
+
+- N11. **Looks like a listed person.** A listed person whom the labeler does not name on some nights is not among
+  that night's listed centroids, so their clear faces pass the "not listed" gate and could come out as a "new" group.
+  Nothing in the rules prevents that, so a group says so: `Group.listed_like` lists the persons whose window centroid's
+  dot product with the group's centroid (from its seeds, after joining) is `>= merge_bar`, best first (then by
+  person). Empty when there is no `merge_bar` or the group has no centroid. The group is kept; the preview page says
+  what it looks like.
+
+**Known limits.** A listed person with no named and no confirmed picture in the window cannot be recognised as listed
+by N11.
+
+**Measured** (DHW 2026-12-11..14, read only, counts only): 37 groups of 5 or more pictures over the four nights,
+holding 410 pictures; 28 of them seen on two or more nights; no group held two pictures taken at the same moment on
+one camera; 1 of 171 staff-confirmed listed pictures would have joined a group. The first attempt's single linkage
+gave one 537-1,219 picture blob per night and pulled in 25 of 152. The first 7-night build gave 39 pieces, 38 of
+which looked like another piece; from listed people, two sets of 8 clear pictures of one person have centroids
+0.82-0.92 alike and of two different people at most 0.64, which puts the pieces at about 10-12 people (N10). Two
+different listed people's centroids over the whole window were up to 0.74 alike (sets of 8: about 0.69), one listed
+person's two window centroids 0.85-0.94; no group of the first builds looked like a listed person (highest 0.66).
+
+**Not judged yet.** No human has looked at these groups. The numbers above say the groups do not chain, do not take
+staff's pictures and are seen again on later nights; they do not say a group is one person, or that the person is not
+on the list. The preview page exists for that: a person looks at each group and answers whether it is one person and
+whether that person is on the list. Until enough groups are judged, nothing here is wired into the nightly run.
 
 ## Evaluation before wiring
 

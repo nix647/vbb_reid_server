@@ -565,6 +565,28 @@ def cmd_follow_check_build(args) -> None:
         raise SystemExit(f"[follow-check-build] FAILED, nothing written: {client.redact(f'{e.__class__.__name__}: {e}')}") from None
 
 
+def cmd_newpeople_build(args) -> None:
+    from . import newpeople_page
+    from .api import BackendClient
+    try:
+        client = BackendClient(args.backend, _read_token(args.token_file))
+    except ValueError as e:  # the message never contains the token
+        raise SystemExit(str(e)) from None
+    day = _run_days(args)[-1]
+    try:
+        preview = newpeople_page.build_preview(client, str(args.facility), day, nights=args.nights, runs_dir=Path(args.runs),
+                                               emb_root=Path(args.emb), tz_name=args.tz, test_runs=args.test_runs)
+        out = newpeople_page.write_preview(Path(args.verify_root), preview)
+    except Exception as e:  # never echo the token
+        raise SystemExit(f"[newpeople-build] FAILED: {client.redact(f'{e.__class__.__name__}: {e}')}") from None
+    for r in preview["night_reports"]:
+        print(f"[newpeople-build] {r['day']}: {r['status']}, {r['candidates']} candidate(s)")
+    pictures = sum(g["n_seeds"] + g["n_grown"] for g in preview["groups"])
+    print(f"[newpeople-build] {len(preview['groups'])} group(s) holding {pictures} picture(s); staff-confirmed listed "
+          f"pictures tested {preview['leak'][0]}, of which {preview['leak'][1]} would join a group\n"
+          f"[newpeople-build] written to {out}")
+
+
 def cmd_quality_report(args) -> None:
     from .quality_report import report
     ex = load_export(args.export, args.aliases)
@@ -928,6 +950,23 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the final reading's list (#78): only the days kept for it, 4 gaps per length at random, only the "
                          "boxes the activity check would draw")
     sp.set_defaults(fn=cmd_follow_check_build)
+
+    sp = sub.add_parser("newpeople-build", help="a preview of possible unregistered people (#149): groups of clear unnamed "
+                                                "faces that look like nobody on the list, for the /new page; by hand")
+    sp.add_argument("--backend", required=True, help="device backend base URL, e.g. https://host/api")
+    sp.add_argument("--token-file", required=True,
+                    help="file holding the worker token (mode 600); never pass the token on the command line")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--emb", required=True, help="embedding cache root")
+    sp.add_argument("--runs", required=True, help="the nightly run's --out folder (run and label files)")
+    sp.add_argument("--verify-root", required=True, help="verification root; the preview goes to <root>/newpeople/")
+    sp.add_argument("--day", default="auto", help="the last night: auto (yesterday, facility time) or YYYY-MM-DD (a range "
+                                                  "A..B gives its last day)")
+    sp.add_argument("--tz", default="Asia/Shanghai", help="the facility's time zone")
+    sp.add_argument("--nights", type=int, default=7, help="how many nights up to --day are read (default 7)")
+    sp.add_argument("--test-runs", action="store_true",
+                    help="read dry runs as the nights' runs (DHW's test line, where every run is a dry run)")
+    sp.set_defaults(fn=cmd_newpeople_build)
 
     sp = sub.add_parser("doctor")
     sp.add_argument("--models", help="model config JSON to load as a test")
