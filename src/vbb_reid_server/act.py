@@ -70,15 +70,20 @@ KIND_OPTIONS: list[tuple[str, str]] = [
 ]
 OPTION_KEYS = [k for k, _ in KIND_OPTIONS]
 NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the activity's name: ticked alone, never beside another
-# The system's activity names this check scores, and the group each is drawn and scored in. The activity record joins the
-# moments the model called feeding or burping into one activity it names "feeding": that name is the mealtime group (喂养).
-_GROUP = {"holding": "holding", "changing": "changing", "feeding": "mealtime", "burping": "mealtime", "bathing": "bath",
-          "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
+# The system's activity names this check scores, and the group each is drawn and scored in. The activity record names
+# feeding and burping apart (two activities, owner 2026-12-17: compliance checks that burping follows feeding); its rows from
+# before that joined them into one activity named feeding, and were renamed mealtime (喂养, their category).
+_GROUP = {"holding": "holding", "changing": "changing", "feeding": "feeding", "burping": "burping", "mealtime": "mealtime",
+          "bathing": "bath", "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
           "soothing": "soothing", "nearby": "nearby"}
 # The reviewer's answers that agree with each group: a clip agrees when one of them is ticked.
-AGREES = {"holding": ("holding",), "changing": ("changing",), "mealtime": ("feeding", "burping"), "bath": ("bath",),
-          "dressing_drying": ("dressing_drying",), "soothing": ("soothing",), "nearby": ("nearby",)}
-_OLD_GROUP = {"feeding": "mealtime"}  # what a unit frozen before this version calls a group (its items' ``expected``)
+AGREES = {"holding": ("holding",), "changing": ("changing",), "feeding": ("feeding",), "burping": ("burping",),
+          "mealtime": ("feeding", "burping"), "bath": ("bath",), "dressing_drying": ("dressing_drying",),
+          "soothing": ("soothing",), "nearby": ("nearby",)}
+# The grouping a unit is drawn and scored under, kept in frozen.json (``groups``). A unit without it was drawn while feeding
+# and burping were one group, named "feeding" before 45db05a and "mealtime" since: both read as mealtime (``_OLD_GROUP``).
+GROUPS = 2
+_OLD_GROUP = {"feeding": "mealtime", "burping": "mealtime"}
 # The answer list's number: bump it whenever an answer is added or changes meaning. The page sends it with each answer, and an
 # answer from a page with another number is refused (that page shows old buttons: it must be reloaded); each clip's answer is
 # saved with it. 3: 喂奶 and 拍嗝 are separate answers. Clips saved before this version carry no number.
@@ -138,10 +143,15 @@ def scored_group(kind) -> str | None:
     return _GROUP.get(kind) if isinstance(kind, str) else None
 
 
-def frozen_group(it: dict) -> str | None:
+def unit_group(fz: dict, g: str | None) -> str | None:
+    """A group as the unit ``fz`` means it, in today's names: a unit drawn under an older grouping reads through
+    ``_OLD_GROUP``. The one place that tells the groupings apart: its clips (``frozen_group``) and its volumes go through it."""
+    return g if fz.get("groups") == GROUPS else _OLD_GROUP.get(g, g)
+
+
+def frozen_group(fz: dict, it: dict) -> str | None:
     """A drawn clip's group as its unit froze it, in today's names."""
-    g = it.get("expected")
-    return _OLD_GROUP.get(g, g)
+    return unit_group(fz, it.get("expected"))
 
 
 def agrees(group, said: list[str]) -> bool:
@@ -151,8 +161,8 @@ def agrees(group, said: list[str]) -> bool:
 
 def answer_group(kind) -> str:
     """The stratum an activity name is drawn and scored in: its ``scored_group``, or ``unscored`` for the names this check
-    does not score. Names of one group (bathing and supporting_in_water, feeding and burping) are drawn together, so within
-    one board and one group the draw is uniform."""
+    does not score. Names of one group (bathing and supporting_in_water) are drawn together, so within one board and one group
+    the draw is uniform; feeding and burping are two groups."""
     return scored_group(kind) or "unscored"
 
 
@@ -532,7 +542,7 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
         counts["no_box"] = sum(1 for it in items if all(p["no_box"] for p in it["parts"]))
         # first_visit_noted: drawn by the code whose page notes a unit's first visit (act_opened.json). A unit drawn before
         # that may have been opened unnoted, so ``follow`` never gives it blue boxes (they could appear halfway through it).
-        data = {"facility_id": str(facility_id), "day": day, "did": did, "drawn_at": int(now),
+        data = {"facility_id": str(facility_id), "day": day, "did": did, "groups": GROUPS, "drawn_at": int(now),
                 "n_per_board": n_per_board, "seed": seed, "first_visit_noted": True, "counts": counts, "items": items}
         unit = frozen_path(did).parent
         unit.mkdir(parents=True, exist_ok=True)
@@ -564,13 +574,14 @@ def _rate(agree: int, scored: int, volume: int = 0) -> dict:
     return {"agree": agree, "scored": scored, "lower": cp_lower(agree, scored), "volume": volume}
 
 
-def _volumes(counts) -> tuple[dict, int]:
-    """The unit's pulled volume per scored group (feeding and burping are both mealtime), and its total over every name."""
+def _volumes(fz: dict) -> tuple[dict, int]:
+    """The unit's pulled volume per scored group, under the grouping it was drawn with (``frozen_group``), and its total over
+    every name."""
     vol: dict[str, int] = defaultdict(int)
     total = 0
-    for kind, n in ((counts or {}).get("pulled_by_kind") or {}).items():
+    for kind, n in ((fz.get("counts") or {}).get("pulled_by_kind") or {}).items():
         total += int(n)
-        e = scored_group(kind)
+        e = unit_group(fz, scored_group(kind))
         if e is not None:
             vol[e] += int(n)
     return vol, total
@@ -598,7 +609,7 @@ def tally(frozen: dict, marks: dict) -> dict:
     split = {g: {"of": 0, "counts": {k: 0 for k in a}, "before": 0} for g, a in AGREES.items() if len(a) > 1}
     unscored_kinds: dict[str, int] = defaultdict(int)
     for it in frozen["items"]:
-        exp = frozen_group(it)
+        exp = frozen_group(frozen, it)
         if exp is not None:
             kinds.setdefault(exp, [0, 0])  # listed even when nothing is scored yet
         else:
@@ -633,7 +644,7 @@ def tally(frozen: dict, marks: dict) -> dict:
         tk["several"] += several
         tk["agree"] += agree
         tk["agree_several"] += agree and several
-    vol, total = _volumes(frozen.get("counts"))
+    vol, total = _volumes(frozen)
     per_kind = {k: _rate(v[0], v[1], vol.get(k, 0)) for k, v in sorted(kinds.items())}
     used = {k: r for k, r in per_kind.items() if r["scored"] and r["volume"]}
     covered = sum(r["volume"] for r in used.values())
@@ -652,7 +663,7 @@ def ticks_text(tk: dict) -> str:
     """How much the agreement leans on several ticks, and the rule that makes it lean."""
     return (f"Several answers ticked: {tk['several']} of {tk['scored']} scored clips, and {tk['agree_several']} of the "
             f"{tk['agree']} agreeing clips. A clip agrees when one of the answers ticked for it matches the system's name "
-            f"(喂奶 and 拍嗝 both match the system's feeding activity).")
+            f"(on clips the system calls mealtime, 喂奶 and 拍嗝 both match).")
 
 
 def split_text(split: dict) -> str:
@@ -707,7 +718,7 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
             for k, n in s["counts"].items():
                 split[g]["counts"][k] += n
         did = str(fz.get("did"))
-        vol, _ = _volumes(fz.get("counts"))
+        vol, _ = _volumes(fz)
         for k in set(t["per_kind"]) | set(vol):
             c = cells.setdefault((did, k), {"did": did, "kind": k, "agree": 0, "scored": 0, "pulled": 0, "volume": 0, "_w": 0.0})
             c["pulled"] += vol.get(k, 0)  # every day's pulled volume of the group, drawn or not
@@ -943,7 +954,8 @@ def _coverage_cells(fz: dict) -> str:
 
 
 _UNIT_NOTE = ("A group is the answers a name agrees with (bathing and supporting in the water are one group; feeding and "
-              "burping are one, mealtime, which 喂奶 and 拍嗝 both agree with), or the names this check does not score. The draw takes up to 3 clips of each group while "
+              "burping are two, and mealtime, the system's name for the two joined before they were apart, agrees with "
+              "喂奶 and 拍嗝 both), or the names this check does not score. The draw takes up to 3 clips of each group while "
               "there is room (with many groups, not every group gets 3), then fills the rest at random. Within one group of "
               "one board and day the clips drawn are a uniform random subset of the clips that had a recording at their "
               "start, so the 97.5 % lower bound holds for that row only. The overall figure weights groups by volume and has "
@@ -1014,8 +1026,8 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
     said = {it["i"]: ticks(mk["answers"].get(str(it["i"]))) for it in fz["items"]}
     miss = "".join(f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(' + '.join(said[it['i']]))}</td></tr>"
                    for it in fz["items"]
-                   if frozen_group(it) is not None and said[it["i"]] is not None and said[it["i"]][0] not in NOT_SCORED
-                   and not agrees(frozen_group(it), said[it["i"]]))
+                   if frozen_group(fz, it) is not None and said[it["i"]] is not None and said[it["i"]][0] not in NOT_SCORED
+                   and not agrees(frozen_group(fz, it), said[it["i"]]))
     other = " · ".join(f"{e(k)} {t[k]}" for k in ("not_with_baby", "wrong_person", "cant_tell", "unanswered"))
     unscored = ", ".join(f"{e(k)} {n}" for k, n in t["unscored_kinds"].items()) or "none"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">

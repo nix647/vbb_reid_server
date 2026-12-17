@@ -198,14 +198,16 @@ def test_the_counts_of_a_unit(tmp_path):
     assert (c["pulled"], c["candidates"], c["no_video"], c["truncated"], c["camera_unknown"]) == (3, 2, 1, 0, 0)
     assert (c["no_box"], c["drawn"]) == (2, 2)  # no tracks file: both drawn clips have no box
     assert c["pulled_by_kind"] == {"holding": 2, "burping": 1} and c["picked"] == {"holding": 1, "burping": 1}
-    assert {it["kind"]: it["expected"] for it in fz["items"]} == {"holding": "holding", "burping": "mealtime"}
+    assert {it["kind"]: it["expected"] for it in fz["items"]} == {"holding": "holding", "burping": "burping"}
+    assert fz["groups"] == act.GROUPS  # the grouping the unit was drawn and is scored under
     assert fz["drawn_at"] > 0 and (fz["did"], fz["day"], fz["facility_id"]) == ("73", DAY, "5")
 
 
 # ----------------------------------------------------------------- strata by expected answer --
 def test_names_that_mean_the_same_answer_are_one_group_and_the_rest_are_unscored():
     g = act.answer_group
-    assert g("bathing") == g("supporting_in_water") == "bath" and g("burping") == g("feeding") == "mealtime"
+    assert g("bathing") == g("supporting_in_water") == "bath"
+    assert (g("feeding"), g("burping"), g("mealtime")) == ("feeding", "burping", "mealtime")  # owner 2026-12-17: two activities
     assert g("chores") == g("walking") == g("") == "unscored"
 
 
@@ -598,11 +600,11 @@ def test_tracks_of_another_session_are_not_used(tmp_path):
 # ----------------------------------------------------------------------------------- answers --
 def test_scored_groups():
     assert [act.scored_group(k) for k in ("holding", "changing", "feeding", "bathing", "supporting_in_water", "dressing",
-                                             "drying", "soothing", "nearby", "burping", "chores", "")] == [
-        "holding", "changing", "mealtime", "bath", "bath", "dressing_drying", "dressing_drying", "soothing", "nearby",
-        "mealtime", None, None]
-    # owner 2026-12-17: feeding (喂奶) and burping (拍嗝) are two activities, mealtime (喂养) their category; the activity
-    # record still joins them into one activity it names "feeding", so that name is the mealtime group, which both agree with
+                                             "drying", "soothing", "nearby", "burping", "mealtime", "chores", "")] == [
+        "holding", "changing", "feeding", "bath", "bath", "dressing_drying", "dressing_drying", "soothing", "nearby",
+        "burping", "mealtime", None, None]
+    # owner 2026-12-17: feeding (喂奶) and burping (拍嗝) are two activities, mealtime (喂养) their category. The activity
+    # record names them apart; its rows from before that joined them were renamed mealtime, which both answers agree with
     assert act.AGREES["mealtime"] == ("feeding", "burping")
     assert all(act.AGREES[g] == (g,) for g in act.AGREES if g != "mealtime")
 
@@ -646,8 +648,10 @@ def _it(i, did, kind, expected="auto"):
     return {"i": i, "did": did, "kind": kind, "expected": act.scored_group(kind) if expected == "auto" else expected}
 
 
-def _unit(did, items, pulled_by_kind):
-    return {"did": did, "day": DAY, "facility_id": "5", "items": items, "counts": {"pulled_by_kind": pulled_by_kind}}
+def _unit(did, items, pulled_by_kind, old=False):
+    """A frozen unit; ``old``: drawn before feeding and burping were two groups (no ``groups`` key)."""
+    return {"did": did, "day": DAY, "facility_id": "5", "items": items, "counts": {"pulled_by_kind": pulled_by_kind}} | (
+        {} if old else {"groups": act.GROUPS})
 
 
 def test_cant_tell_and_wrong_person_are_not_scored_but_not_with_baby_is_a_miss():
@@ -667,11 +671,11 @@ def test_the_lower_bound_is_the_clopper_pearson_one_not_the_share():
 
 
 def test_a_units_overall_share_weighs_each_kind_by_its_volume_and_has_no_bound():
-    items = [_it(i, "73", "holding") for i in range(10)] + [_it(10 + i, "73", "burping") for i in range(10)]
-    answers = {str(i): ("holding" if i < 5 else "feeding") for i in range(10)} | {str(10 + i): "feeding" for i in range(10)}
-    t = act.tally(_unit("73", items, {"holding": 90, "feeding": 6, "burping": 4}), {"answers": answers})
-    assert t["per_kind"]["holding"]["agree"] == 5 and t["per_kind"]["mealtime"]["agree"] == 10
-    assert t["per_kind"]["holding"]["volume"] == 90 and t["per_kind"]["mealtime"]["volume"] == 10  # both are mealtime
+    items = [_it(i, "73", "holding") for i in range(10)] + [_it(10 + i, "73", "bathing") for i in range(10)]
+    answers = {str(i): ("holding" if i < 5 else "bath") for i in range(10)} | {str(10 + i): "bath" for i in range(10)}
+    t = act.tally(_unit("73", items, {"holding": 90, "bathing": 6, "supporting_in_water": 4}), {"answers": answers})
+    assert t["per_kind"]["holding"]["agree"] == 5 and t["per_kind"]["bath"]["agree"] == 10
+    assert t["per_kind"]["holding"]["volume"] == 90 and t["per_kind"]["bath"]["volume"] == 10  # both names are bath
     assert t["overall"]["rate"] == pytest.approx(0.9 * 0.5 + 0.1 * 1.0)  # not the plain 15 / 20
     assert "weighted by volume, no bound" in t["overall"]["text"] and "lower" not in t["overall"]
 
@@ -679,7 +683,7 @@ def test_a_units_overall_share_weighs_each_kind_by_its_volume_and_has_no_bound()
 def test_the_volume_with_no_scored_answer_is_reported():
     items = [_it(0, "73", "holding"), _it(1, "73", "feeding")]
     t = act.tally(_unit("73", items, {"holding": 50, "feeding": 50, "chores": 100}), {"answers": {"0": "holding"}})
-    assert t["overall"]["rate"] == 1.0 and t["per_kind"]["mealtime"]["scored"] == 0 and t["per_kind"]["mealtime"]["lower"] is None
+    assert t["overall"]["rate"] == 1.0 and t["per_kind"]["feeding"]["scored"] == 0 and t["per_kind"]["feeding"]["lower"] is None
     assert (t["overall"]["covered"], t["overall"]["total"]) == (50, 200)
     assert "50 of 200" in t["overall"]["text"]
 
@@ -713,32 +717,48 @@ def test_an_answer_the_system_has_no_name_for_counts_against_its_name_unless_tha
                "4": ["massage"], "5": ["play"], "6": ["cant_tell"]}  # clip 7 unanswered
     t = act.tally(_unit("73", items, {"holding": 10, "feeding": 2, "chores": 1}), {"answers": answers})
     assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (2, 4)
-    assert (t["per_kind"]["mealtime"]["agree"], t["per_kind"]["mealtime"]["scored"]) == (0, 1)
+    assert (t["per_kind"]["feeding"]["agree"], t["per_kind"]["feeding"]["scored"]) == (0, 1)
     # counted over every clip answered with what the person did, the unscored name's clip included
     assert t["no_name"] == {"counts": {"massage": 3, "play": 2, "cleaning": 1}, "of": 6}
     text = act.no_name_text(t["no_name"])
     assert "按摩 / 抚触 3 · 玩耍 2 · 清洁护理 1, of 6 answered clips" in text and "against the system's name" in text
 
 
+def test_feeding_and_burping_score_apart_on_a_unit_drawn_after_the_split():
+    # owner 2026-12-17: two activities. A clip the record named feeding agrees with 喂奶, one named burping with 拍嗝
+    items = [_it(0, "73", "feeding"), _it(1, "73", "feeding"), _it(2, "73", "burping"), _it(3, "73", "burping")]
+    ans = {"0": ["feeding"], "1": ["burping"], "2": ["burping"], "3": ["feeding", "burping"]}
+    t = act.tally(_unit("73", items, {"feeding": 8, "burping": 2}), {"answers": ans})
+    f, b = t["per_kind"]["feeding"], t["per_kind"]["burping"]
+    assert (f["agree"], f["scored"], f["volume"]) == (1, 2, 8) and (b["agree"], b["scored"], b["volume"]) == (2, 2, 2)
+    assert "mealtime" not in t["per_kind"]
+    page = html.unescape(act.results_html("5_2026-12-18_73", _unit("73", items, {"feeding": 8, "burping": 2}),
+                                          {"answers": ans}))
+    assert "<td>2</td><td>feeding</td><td>burping</td>" in page  # a 拍嗝 tick on a feeding clip is a miss now
+
+
 def test_mealtime_agrees_with_feeding_burping_or_both_and_old_units_pool_with_new_ones():
-    new = _unit("73", [_it(i, "73", "feeding") for i in range(4)], {"feeding": 8, "burping": 2})
+    # rows the record wrote before the split joined feeding and burping; they were renamed mealtime
+    new = _unit("73", [_it(i, "73", "mealtime") for i in range(4)], {"mealtime": 8, "feeding": 2})
     ans_new = {"0": ["feeding"], "1": ["burping"], "2": ["feeding", "burping"], "3": ["holding"]}
     lists = {str(i): act.ANSWER_LIST for i in range(4)}
     t = act.tally(new, {"answers": ans_new, "lists": lists})
     m = t["per_kind"]["mealtime"]
-    assert (m["agree"], m["scored"], m["volume"]) == (3, 4, 10)
+    assert (m["agree"], m["scored"], m["volume"]) == (3, 4, 8)
+    assert "feeding" not in t["per_kind"] and (t["overall"]["covered"], t["overall"]["total"]) == (8, 10)  # nothing drawn
     assert t["split"] == {"mealtime": {"of": 4, "counts": {"feeding": 2, "burping": 2}, "before": 0}}
-    # a unit frozen before 2026-12-17 names the group "feeding": it reads as mealtime, with that day's volume
-    old = _unit("74", [_it(0, "74", "feeding", expected="feeding"), _it(1, "74", "burping", expected="feeding")],
-                {"feeding": 5})
+    # a unit drawn before the split names the group "feeding" (before #92) or "mealtime" (#92), both mealtime, with that
+    # day's volume of the names it then joined
+    old = _unit("74", [_it(0, "74", "feeding", expected="feeding"), _it(1, "74", "burping", expected="mealtime")],
+                {"feeding": 4, "burping": 1}, old=True)
     ans_old = {"0": "feeding", "1": ["feeding"]}  # saved while 喂奶 / 拍嗝 was one answer: no list number
     t_old = act.tally(old, {"answers": ans_old})
     m = t_old["per_kind"]["mealtime"]
-    assert set(t_old["per_kind"]) == {"mealtime"} and (m["agree"], m["scored"], m["volume"]) == (2, 2, 5)
+    assert set(t_old["per_kind"]) == {"mealtime"} and (m["agree"], m["scored"], m["volume"]) == (2, 2, 5)  # 4 + 1
     assert t_old["overall"]["rate"] == 1.0
     assert t_old["split"] == {"mealtime": {"of": 0, "counts": {"feeding": 0, "burping": 0}, "before": 2}}
     p = act.pooled([(new, {"answers": ans_new, "lists": lists}), (old, {"answers": ans_old})])
-    assert set(p["per_kind"]) == {"mealtime"} and p["per_kind"]["mealtime"]["boards"] == 2
+    assert p["per_kind"]["mealtime"]["boards"] == 2
     assert p["split"] == {"mealtime": {"of": 4, "counts": {"feeding": 2, "burping": 2}, "before": 2}}
     text = act.split_text(p["split"])
     assert "Mealtime (喂养) clips, which 喂奶 and 拍嗝 both agree with: 喂奶 2 · 拍嗝 2, of 4 scored clips" in text
@@ -747,7 +767,7 @@ def test_mealtime_agrees_with_feeding_burping_or_both_and_old_units_pool_with_ne
 
 def test_results_count_feeding_and_burping_and_a_burp_on_an_old_unit_is_no_miss():
     fz = _unit("74", [_it(0, "74", "feeding", expected="feeding"), _it(1, "74", "feeding", expected="feeding")],
-               {"feeding": 5})
+               {"feeding": 5}, old=True)
     mk = {"answers": {"0": ["burping"], "1": ["holding"]}, "lists": {"0": act.ANSWER_LIST, "1": act.ANSWER_LIST}}
     page = html.unescape(act.results_html("5_2026-12-14_74", fz, mk))
     assert "<td>1</td><td>feeding</td>" not in page and "<td>2</td><td>feeding</td><td>holding</td>" in page
@@ -802,7 +822,7 @@ def test_a_day_with_nothing_scored_does_not_count_for_its_cell():
 
 def test_a_kind_on_one_board_only_is_that_boards_rate():
     p = _pool(_answered("73", "holding", 10, 5, 100), _answered("74", "feeding", 10, 10, 50))
-    assert p["per_kind"]["mealtime"]["rate"] == 1.0 and p["per_kind"]["mealtime"]["boards"] == 1
+    assert p["per_kind"]["feeding"]["rate"] == 1.0 and p["per_kind"]["feeding"]["boards"] == 1
     assert p["per_kind"]["holding"]["rate"] == 0.5
     assert p["overall"]["rate"] == pytest.approx((100 * 0.5 + 50 * 1.0) / 150)
 
@@ -905,9 +925,9 @@ def served(tmp_path):
 
 @pytest.fixture
 def served_meal(tmp_path):
-    """A unit whose clips the system named feeding and burping: the mealtime group."""
-    acts = [activity(1, kind="feeding", start=1000, last=1100, tracks=((12, 1001.0),)),
-            activity(2, kind="burping", start=2000, last=2100, tracks=((13, 2001.0),))]
+    """A unit whose clips the record wrote before feeding and burping were two activities (renamed mealtime)."""
+    acts = [activity(1, kind="mealtime", start=1000, last=1100, tracks=((12, 1001.0),)),
+            activity(2, kind="mealtime", start=2000, last=2100, tracks=((13, 2001.0),))]
     media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
     files = {turl("73", "S"): tracks_file([frame(1010.0, ids=(12,)), frame(2010.0, ids=(13,))], start=900.0)}
     httpd, args = _serve(tmp_path, acts, media, files)
@@ -1150,7 +1170,7 @@ def test_results_say_how_often_several_answers_were_ticked_and_the_rule(served):
     assert "one of the answers ticked" in text
     assert "soothing + nearby" in text  # where the answer differed: every tick, in the buttons' order
     assert "unless an answer matching the system's name was ticked too" in text
-    assert "喂奶 and 拍嗝 both match the system's feeding activity" in text
+    assert "on clips the system calls mealtime, 喂奶 and 拍嗝 both match" in text
     assert "按摩 / 抚触 0 · 玩耍 0 · 清洁护理 0, of 3 answered clips" in text
     page = html.unescape(_req(f"{base}/act")[1].decode())
     assert "2 of 3 scored clips" in page and "1 of the 2 agreeing clips" in page and "one of the answers ticked" in page
