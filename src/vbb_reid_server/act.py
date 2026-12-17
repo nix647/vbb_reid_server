@@ -48,13 +48,15 @@ from zoneinfo import ZoneInfo
 from .metrics import cp_lower
 from .verify import _STYLE, IMAGE_PREFIX, MAX_POST, _atomic_json, _js
 
-# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is. Any of the first eleven
+# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is. Any of the first twelve
 # can be ticked together (owner 2026-12-17: "one activity may be judged in different ways"); the last two stand alone.
-# 按摩 / 抚触, 玩耍 and 清洁护理: owner 2026-12-17.
+# 按摩 / 抚触, 玩耍 and 清洁护理: owner 2026-12-17. 喂奶 and 拍嗝 are two activities (owner 2026-12-17: compliance checks
+# that burping follows feeding); 喂养 is their category, ``mealtime`` in code.
 KIND_OPTIONS: list[tuple[str, str]] = [
     ("holding", "抱着宝宝"),
     ("changing", "换尿布"),
-    ("feeding", "喂奶 / 拍嗝"),
+    ("feeding", "喂奶"),
+    ("burping", "拍嗝"),
     ("bath", "洗澡 / 水中扶抱"),
     ("dressing_drying", "穿衣 / 擦干"),
     ("soothing", "安抚"),
@@ -68,16 +70,28 @@ KIND_OPTIONS: list[tuple[str, str]] = [
 ]
 OPTION_KEYS = [k for k, _ in KIND_OPTIONS]
 NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the activity's name: ticked alone, never beside another
-_EXPECTED = {"holding": "holding", "changing": "changing", "feeding": "feeding", "bathing": "bath",
-             "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
-             "soothing": "soothing", "nearby": "nearby", "burping": "feeding"}
+# The system's activity names this check scores, and the group each is drawn and scored in. The activity record joins the
+# moments the model called feeding or burping into one activity it names "feeding": that name is the mealtime group (喂养).
+_GROUP = {"holding": "holding", "changing": "changing", "feeding": "mealtime", "burping": "mealtime", "bathing": "bath",
+          "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
+          "soothing": "soothing", "nearby": "nearby"}
+# The reviewer's answers that agree with each group: a clip agrees when one of them is ticked.
+AGREES = {"holding": ("holding",), "changing": ("changing",), "mealtime": ("feeding", "burping"), "bath": ("bath",),
+          "dressing_drying": ("dressing_drying",), "soothing": ("soothing",), "nearby": ("nearby",)}
+_OLD_GROUP = {"feeding": "mealtime"}  # what a unit frozen before this version calls a group (its items' ``expected``)
+# The answer list's number: bump it whenever an answer is added or changes meaning. The page sends it with each answer, and an
+# answer from a page with another number is refused (that page shows old buttons: it must be reloaded); each clip's answer is
+# saved with it. 3: 喂奶 and 拍嗝 are separate answers. Clips saved before this version carry no number.
+ANSWER_LIST = 3
+_SPLIT_SINCE = {"mealtime": 3}  # from which list a group's answers were separate buttons
 # Answers no name of the system's agrees with: ticked like the others, and a clip ticked only with them counts against the
 # system's name. How often each is ticked says whether the camera should learn it. Worked out from the lists above, so an
 # answer leaves this list once a system name maps to it.
-NO_NAME = [k for k in OPTION_KEYS if k not in _EXPECTED.values() and k not in NOT_SCORED and k != "not_with_baby"]
+NO_NAME = [k for k in OPTION_KEYS
+           if not any(k in a for a in AGREES.values()) and k not in NOT_SCORED and k != "not_with_baby"]
 # The key that ticks each answer, shown in front of it on the page. 1-9 and 0 tick what they ticked before 2026-12-17, so a
-# reviewer's habits still hold; the answers added that day take Q, W and E.
-KEYS = {"holding": "1", "changing": "2", "feeding": "3", "bath": "4", "dressing_drying": "5", "soothing": "6",
+# reviewer's habits still hold; the answers added that day take Q, W, E and R.
+KEYS = {"holding": "1", "changing": "2", "feeding": "3", "burping": "r", "bath": "4", "dressing_drying": "5", "soothing": "6",
         "massage": "q", "play": "w", "cleaning": "e", "nearby": "7", "not_with_baby": "8", "wrong_person": "9", "cant_tell": "0"}
 
 MARGIN_S = 5            # footage kept before an activity's start and after its last second
@@ -118,16 +132,28 @@ def options_data() -> list[list[str]]:
     return [[k, label, KEYS[k]] for k, label in KIND_OPTIONS]
 
 
-def expected_answer(kind) -> str | None:
-    """The reviewer's answer that agrees with the system's activity name; None = a name the check does not score."""
-    return _EXPECTED.get(kind) if isinstance(kind, str) else None
+def scored_group(kind) -> str | None:
+    """The group the system's activity name is scored in (``AGREES`` says which answers agree with it); None = a name the
+    check does not score."""
+    return _GROUP.get(kind) if isinstance(kind, str) else None
+
+
+def frozen_group(it: dict) -> str | None:
+    """A drawn clip's group as its unit froze it, in today's names."""
+    g = it.get("expected")
+    return _OLD_GROUP.get(g, g)
+
+
+def agrees(group, said: list[str]) -> bool:
+    """Whether the ticked answers agree with the group: one of its answers is among them."""
+    return any(k in said for k in AGREES.get(group, ()))
 
 
 def answer_group(kind) -> str:
-    """The stratum an activity name is drawn and scored in: the reviewer's answer that agrees with it, or ``unscored`` for the
-    names this check does not score. Names that mean the same answer (bathing and supporting_in_water, feeding and burping)
-    are one group, so within one board and one group the draw is uniform."""
-    return expected_answer(kind) or "unscored"
+    """The stratum an activity name is drawn and scored in: its ``scored_group``, or ``unscored`` for the names this check
+    does not score. Names of one group (bathing and supporting_in_water, feeding and burping) are drawn together, so within
+    one board and one group the draw is uniform."""
+    return scored_group(kind) or "unscored"
 
 
 def video_url_ok(url) -> bool:
@@ -498,7 +524,7 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
                               "clip_to": round(hi - rec["start"], 3), "boxes": boxes,
                               "frame_w": tr["w"] if tr else None, "frame_h": tr["h"] if tr else None, "no_box": not boxes})
             row = {k: v for k, v in a.items() if k not in ("_chain", "_cut")}
-            items.append({"i": idx, "did": did, "kind": a["kind"], "expected": expected_answer(a["kind"]), "activity": row,
+            items.append({"i": idx, "did": did, "kind": a["kind"], "expected": scored_group(a["kind"]), "activity": row,
                           "truncated": a["_cut"], **parts[0], "parts": parts})
             picked[a["kind"]] += 1
         counts["picked"] = dict(sorted(picked.items()))
@@ -539,36 +565,40 @@ def _rate(agree: int, scored: int, volume: int = 0) -> dict:
 
 
 def _volumes(counts) -> tuple[dict, int]:
-    """The unit's pulled volume per expected answer (burping counts as feeding), and its total over every name."""
+    """The unit's pulled volume per scored group (feeding and burping are both mealtime), and its total over every name."""
     vol: dict[str, int] = defaultdict(int)
     total = 0
     for kind, n in ((counts or {}).get("pulled_by_kind") or {}).items():
         total += int(n)
-        e = expected_answer(kind)
+        e = scored_group(kind)
         if e is not None:
             vol[e] += int(n)
     return vol, total
 
 
 def tally(frozen: dict, marks: dict) -> dict:
-    """One unit (one board, one day): agreement per answer group (``answer_group``). A clip is scored when the system's name
-    has an expected answer and the reviewer did not say ``cant_tell`` or ``wrong_person``; it agrees when that expected answer
-    is one of the ticks (owner 2026-12-17: "as long as it matches one of them, it is correct"). ``not_with_baby`` is scored: it
+    """One unit (one board, one day): agreement per group (``answer_group``). A clip is scored when the system's name has a
+    group and the reviewer did not say ``cant_tell`` or ``wrong_person``; it agrees when one of the group's answers is among
+    the ticks (owner 2026-12-17: "as long as it matches one of them, it is correct"). ``not_with_baby`` is scored: it
     disagrees with every name that is not ticked beside it. ``lower`` is the one-sided 97.5 % Clopper-Pearson bound: within one
     board, one day and one group the drawn clips are a uniform random subset of those that had a recording, and each still
     agrees or not, so it holds for that row, and only there. The overall share weighs each scored group by its pulled volume
     that day and has no bound; ``covered`` of ``total`` pulled activities are of a scored group. ``ticks``: of the scored
     clips, how many had several ticks, and of the agreeing ones (more ticks make agreeing easier). ``no_name``: how many of the
     clips answered with what the person did (every answer but ``cant_tell`` and ``wrong_person``, whatever the system's name)
-    had each answer of ``NO_NAME`` ticked."""
+    had each answer of ``NO_NAME`` ticked. ``split``: for a group several answers agree with (mealtime: 喂奶 and 拍嗝), how
+    many of its scored clips had each ticked, over the clips answered while they were separate buttons; ``before`` counts the
+    others (an answer saved as 喂奶 / 拍嗝 reads as 喂奶, which would say nothing about burping)."""
     answers = marks.get("answers") or {}
+    lists = marks.get("lists") or {}
     kinds: dict[str, list[int]] = {}
     out = {"cant_tell": 0, "wrong_person": 0, "not_with_baby": 0, "unscored": 0, "unanswered": 0}
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
+    split = {g: {"of": 0, "counts": {k: 0 for k in a}, "before": 0} for g, a in AGREES.items() if len(a) > 1}
     unscored_kinds: dict[str, int] = defaultdict(int)
     for it in frozen["items"]:
-        exp = it.get("expected")
+        exp = frozen_group(it)
         if exp is not None:
             kinds.setdefault(exp, [0, 0])  # listed even when nothing is scored yet
         else:
@@ -588,7 +618,15 @@ def tally(frozen: dict, marks: dict) -> dict:
             out["not_with_baby"] += 1
         if exp is None:
             continue
-        agree, several = exp in a, len(a) > 1
+        agree, several = agrees(exp, a), len(a) > 1
+        if exp in split:
+            lst = lists.get(str(it["i"]))
+            if type(lst) is not int or lst < _SPLIT_SINCE[exp]:
+                split[exp]["before"] += 1
+            else:
+                split[exp]["of"] += 1
+                for k in split[exp]["counts"]:
+                    split[exp]["counts"][k] += k in a
         kinds[exp][1] += 1
         kinds[exp][0] += agree
         tk["scored"] += 1
@@ -607,13 +645,30 @@ def tally(frozen: dict, marks: dict) -> dict:
     else:
         rate, text = None, f"Overall agreement: nothing scored yet ({total} activities pulled)"
     return {"did": frozen.get("did"), "per_kind": per_kind, **out, "unscored_kinds": dict(sorted(unscored_kinds.items())),
-            "ticks": tk, "no_name": nn, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+            "ticks": tk, "no_name": nn, "split": split, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
 
 
 def ticks_text(tk: dict) -> str:
     """How much the agreement leans on several ticks, and the rule that makes it lean."""
     return (f"Several answers ticked: {tk['several']} of {tk['scored']} scored clips, and {tk['agree_several']} of the "
-            f"{tk['agree']} agreeing clips. A clip agrees when the system's name is one of the answers ticked for it.")
+            f"{tk['agree']} agreeing clips. A clip agrees when one of the answers ticked for it matches the system's name "
+            f"(喂奶 and 拍嗝 both match the system's feeding activity).")
+
+
+def split_text(split: dict) -> str:
+    """For each group several answers agree with: how often each was ticked."""
+    labels = dict(KIND_OPTIONS)
+    out = []
+    for g, s in split.items():
+        counts = " · ".join(f"{labels[k]} {n}" for k, n in s["counts"].items())
+        both = " and ".join(labels[k] for k in s["counts"])
+        before = (f"; {s['before']} more were answered while {' / '.join(labels[k] for k in s['counts'])} was one answer, so "
+                  f"they are left out") if s["before"] else ""
+        out.append(f"{_GROUP_NAMES.get(g, g)} clips, which {both} both agree with: {counts}, of {s['of']} scored clips{before}.")
+    return " ".join(out)
+
+
+_GROUP_NAMES = {"mealtime": "Mealtime (喂养)"}
 
 
 def no_name_text(nn: dict) -> str:
@@ -637,6 +692,7 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
     grand = 0
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
+    split = {g: {"of": 0, "counts": {k: 0 for k in a}, "before": 0} for g, a in AGREES.items() if len(a) > 1}
     for fz, mk in units:
         t = tally(fz, mk)
         grand += t["overall"]["total"]
@@ -645,6 +701,11 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
         nn["of"] += t["no_name"]["of"]
         for k in NO_NAME:
             nn["counts"][k] += t["no_name"]["counts"][k]
+        for g, s in t["split"].items():
+            split[g]["of"] += s["of"]
+            split[g]["before"] += s["before"]
+            for k, n in s["counts"].items():
+                split[g]["counts"][k] += n
         did = str(fz.get("did"))
         vol, _ = _volumes(fz.get("counts"))
         for k in set(t["per_kind"]) | set(vol):
@@ -675,7 +736,7 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
                 f"check does not score, or a day, board and group with no scored answer).")
     else:
         rate, text = None, "Overall agreement: nothing scored yet"
-    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "no_name": nn,
+    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "no_name": nn, "split": split,
             "overall": {"rate": rate, "text": text}}
 
 
@@ -706,9 +767,10 @@ class ActStore:
             m = json.loads(f.read_text(encoding="utf-8"))
             if isinstance(m, dict):
                 answers = {str(k): t for k, v in dict(m.get("answers") or {}).items() if (t := ticks(v)) is not None}
-                return {"answers": answers, "done": m.get("done") is True,
+                lists = {str(k): v for k, v in dict(m.get("lists") or {}).items() if str(k) in answers and type(v) is int}
+                return {"answers": answers, "lists": lists, "done": m.get("done") is True,
                         "reviewer": str(m.get("reviewer") or ""), "updated_at": m.get("updated_at")}
-        return {"answers": {}, "done": False, "reviewer": "", "updated_at": None}
+        return {"answers": {}, "lists": {}, "done": False, "reviewer": "", "updated_at": None}
 
     def first_answer_at(self, night: str):
         """When the unit's first answer (or its done mark) was saved, from ``act_marks.log``; None when nobody has answered.
@@ -773,9 +835,9 @@ class ActStore:
         return data["items"]
 
     def save(self, night: str, frozen: dict, body) -> dict:
-        """One clip's answer (``i`` and ``answer``: the whole set ticked for it, as ``ticks`` reads it; one answer on its own,
-        from a page loaded before 2026-12-17, is one tick; an empty list unticks the last and leaves the clip unanswered)
-        and/or ``done: true``. A later set for the same clip replaces the earlier one in ``act_marks.json``;
+        """One clip's answer (``i``, ``answer``: the whole set ticked for it, as ``ticks`` reads it, an empty list unticking
+        the last and leaving the clip unanswered; and ``list``, the page's ``ANSWER_LIST``: an answer from a page with
+        another list is refused, since that page's buttons are not today's) and/or ``done: true``. A later set for the same clip replaces the earlier one in ``act_marks.json``;
         ``act_marks.log`` keeps every one, with the set it replaced. Once the unit is done it takes no more answers: the
         results show what the system said, so an answer after them would no longer be blind."""
         if not isinstance(body, dict):
@@ -788,6 +850,8 @@ class ActStore:
         if has_answer:
             if type(i) is not int or not 0 <= i < len(frozen["items"]):
                 raise ValueError(f"bad clip number {i!r}")
+            if body.get("list") != ANSWER_LIST:
+                raise ValueError("this page shows an older list of answers: reload it, then answer this clip again")
             new = [] if body.get("answer") == [] else ticks(body.get("answer"))
             if new is None:
                 raise ValueError(f"bad answer {body.get('answer')!r}: known answers, each once; 看不清 and the box answer "
@@ -800,12 +864,14 @@ class ActStore:
                 raise ValueError("this unit is done: its answers can no longer be changed")
             lines = []
             if has_answer:
-                lines.append({"at": at, "i": i, "answer": new, "replaced": m["answers"].get(str(i)),
+                lines.append({"at": at, "i": i, "answer": new, "replaced": m["answers"].get(str(i)), "list": ANSWER_LIST,
                               "reviewer": reviewer or m["reviewer"]})
                 if new:
                     m["answers"][str(i)] = new
+                    m["lists"][str(i)] = ANSWER_LIST
                 else:
                     m["answers"].pop(str(i), None)
+                    m["lists"].pop(str(i), None)
             if done and not m["done"]:
                 m["done"] = True
                 lines.append({"at": at, "done": True, "reviewer": reviewer or m["reviewer"]})
@@ -847,7 +913,7 @@ def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None
         for j, p in enumerate(it["parts"])]} for it in fz["items"]]
     has_blue = any(len(e) == 5 for it in items for p in it["parts"] for e in p["blue"])
     return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done), "has_blue": has_blue,
-            "options": options_data(), "single": list(NOT_SCORED), "items": items}
+            "options": options_data(), "single": list(NOT_SCORED), "list": ANSWER_LIST, "items": items}
 
 
 def _pct(x) -> str:
@@ -876,8 +942,8 @@ def _coverage_cells(fz: dict) -> str:
     return "".join(f"<td>{html.escape(str(v))}</td>" for v in coverage_row(fz).values())
 
 
-_UNIT_NOTE = ("A group is the reviewer's answer a name agrees with (bathing and supporting in the water are one group, feeding "
-              "and burping are one), or the names this check does not score. The draw takes up to 3 clips of each group while "
+_UNIT_NOTE = ("A group is the answers a name agrees with (bathing and supporting in the water are one group; feeding and "
+              "burping are one, mealtime, which 喂奶 and 拍嗝 both agree with), or the names this check does not score. The draw takes up to 3 clips of each group while "
               "there is room (with many groups, not every group gets 3), then fills the rest at random. Within one group of "
               "one board and day the clips drawn are a uniform random subset of the clips that had a recording at their "
               "start, so the 97.5 % lower bound holds for that row only. The overall figure weights groups by volume and has "
@@ -933,6 +999,7 @@ unit takes no more answers.</p>
 <p><b>{e(p['overall']['text'])}</b></p>
 <p>{e(ticks_text(p['ticks']))}</p>
 <p>{e(no_name_text(p['no_name']))}</p>
+<p>{e(split_text(p['split']))}</p>
 <p class=muted>{e(_POOL_NOTE)}</p>
 </main></body></html>"""
 
@@ -947,8 +1014,8 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
     said = {it["i"]: ticks(mk["answers"].get(str(it["i"]))) for it in fz["items"]}
     miss = "".join(f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(' + '.join(said[it['i']]))}</td></tr>"
                    for it in fz["items"]
-                   if it.get("expected") is not None and said[it["i"]] is not None and said[it["i"]][0] not in NOT_SCORED
-                   and it["expected"] not in said[it["i"]])
+                   if frozen_group(it) is not None and said[it["i"]] is not None and said[it["i"]][0] not in NOT_SCORED
+                   and not agrees(frozen_group(it), said[it["i"]]))
     other = " · ".join(f"{e(k)} {t[k]}" for k in ("not_with_baby", "wrong_person", "cant_tell", "unanswered"))
     unscored = ", ".join(f"{e(k)} {n}" for k, n in t["unscored_kinds"].items()) or "none"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -957,6 +1024,7 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
 <p><b>{e(t['overall']['text'])}</b></p>
 <p>{e(ticks_text(t['ticks']))}</p>
 <p>{e(no_name_text(t['no_name']))}</p>
+<p>{e(split_text(t['split']))}</p>
 <p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
 <h3>What became of the day</h3>
 <table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
@@ -964,7 +1032,7 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
 <table><tr><th>group</th><th>agree</th><th>scored</th><th>share agreeing</th><th>at least (97.5 %, rounded down)</th><th>pulled that day</th></tr>{body}</table>
 <p class=muted>{e(_UNIT_NOTE)}</p>
 <p class=muted>Not scored or counted apart: {other} · activity names this check does not score: {e(unscored)}.
-"Not with the baby" counts against the system unless the system's name was ticked too.</p>
+"Not with the baby" counts against the system unless an answer matching the system's name was ticked too.</p>
 <h3>Where the answer differed</h3>
 <table><tr><th>clip</th><th>system said</th><th>reviewer said</th></tr>{miss or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>
 </main></body></html>"""
@@ -1087,7 +1155,7 @@ async function resync(){ try { const r = await fetch("/act/" + D.night + "/marks
     if (pending === 0) { answers = m.answers || {}; marks(); } }
   catch (e) { status("Not saved, and the saved answers could not be read: reload the page", true); } }
 function save(i, set){ pending++;
-  chain = chain.then(() => post({i: i, answer: set})).then(
+  chain = chain.then(() => post({i: i, answer: set, list: D.list})).then(
     m => { unsaved.delete(i); saveState(); if (--pending === 0) { answers = m.answers || {}; marks(); } },
     async e => { unsaved.add(i); saveState(e.message); if (--pending === 0) await resync(); }); }
 function toggle(key){ if (D.done) return; if (!loaded) { status("Still loading saved answers…", true); return; }

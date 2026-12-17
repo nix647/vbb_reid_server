@@ -109,8 +109,9 @@ const text = el => (el && el.textContent) || "";
     shortcut("1", "metaKey"); await settle();       // nor is going to the first tab
     shortcut("e", "altKey"); await settle();        // nor anything with Alt
     docListeners.keydown({ key: "w", target: { tagName: "INPUT" }, preventDefault() {} }); await settle();   // typing a name
-    for (const k of ["7", "8", "9", "0"]) { key(k); await settle(); }
+    for (const k of ["r", "7", "8", "9", "0"]) { key(k); await settle(); }
     out.bodies = posts().filter(f => f.body && "answer" in f.body).map(f => f.body.answer);
+    out.lists = posts().filter(f => f.body && "answer" in f.body).map(f => f.body.list);
   } else if (scenario === "fail") {                 // a save that fails: nothing hides it, done waits, a re-read keeps newer ticks
     key("1"); await settle();                       // clip 1: holding, saved
     fail.next = 1; key("3"); await settle(); await settle();   // feeding: this save fails; the page re-reads what is saved

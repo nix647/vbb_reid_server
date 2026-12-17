@@ -101,7 +101,7 @@ def test_the_page_draws_the_blue_boxes_of_a_unit_nobody_has_answered(recording, 
 def test_a_unit_already_answered_is_never_given_blue_boxes(recording, tmp_path):
     root = tmp_path / "verify"
     fz = drawn_unit(root)
-    act.ActStore(root).save(UNIT, fz, {"i": 0, "answer": "holding"})
+    act.ActStore(root).save(UNIT, fz, {"i": 0, "answer": ["holding"], "list": act.ANSWER_LIST})
     written, logs = run_build(root, recording, tmp_path, make_follower=lambda s: pytest.fail("no follower is needed"))
     assert written == [] and not (root / "act" / UNIT / FW.FILE).exists()
     assert any("units already answered" in x for x in logs)
@@ -111,8 +111,8 @@ def test_a_unit_answered_and_then_unticked_still_counts_as_answered(recording, t
     root = tmp_path / "verify"
     fz = drawn_unit(root)
     A = act.ActStore(root)
-    A.save(UNIT, fz, {"i": 0, "answer": ["holding"]})
-    A.save(UNIT, fz, {"i": 0, "answer": []})  # the last tick taken back: no answer is left, but someone has answered
+    A.save(UNIT, fz, {"i": 0, "answer": ["holding"], "list": act.ANSWER_LIST})
+    A.save(UNIT, fz, {"i": 0, "answer": [], "list": act.ANSWER_LIST})  # the last tick taken back: no answer is left, but someone has answered
     written, logs = run_build(root, recording, tmp_path, make_follower=lambda s: pytest.fail("no follower is needed"))
     assert written == [] and any("units already answered" in x for x in logs)
 
@@ -127,7 +127,7 @@ def test_a_unit_answered_while_it_was_followed_gets_no_file(recording, tmp_path)
         def follow(self, frames, box, reset=True):
             AnswersFirst.calls += 1
             if AnswersFirst.calls == 3:   # the self-test makes two calls; this is the first recording's
-                act.ActStore(root).save(UNIT, fz, {"i": 0, "answer": "holding"})
+                act.ActStore(root).save(UNIT, fz, {"i": 0, "answer": ["holding"], "list": act.ANSWER_LIST})
             return super().follow(frames, box)
 
     written, logs = run_build(root, recording, tmp_path, follower=AnswersFirst())

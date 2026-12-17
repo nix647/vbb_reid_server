@@ -198,13 +198,14 @@ def test_the_counts_of_a_unit(tmp_path):
     assert (c["pulled"], c["candidates"], c["no_video"], c["truncated"], c["camera_unknown"]) == (3, 2, 1, 0, 0)
     assert (c["no_box"], c["drawn"]) == (2, 2)  # no tracks file: both drawn clips have no box
     assert c["pulled_by_kind"] == {"holding": 2, "burping": 1} and c["picked"] == {"holding": 1, "burping": 1}
+    assert {it["kind"]: it["expected"] for it in fz["items"]} == {"holding": "holding", "burping": "mealtime"}
     assert fz["drawn_at"] > 0 and (fz["did"], fz["day"], fz["facility_id"]) == ("73", DAY, "5")
 
 
 # ----------------------------------------------------------------- strata by expected answer --
 def test_names_that_mean_the_same_answer_are_one_group_and_the_rest_are_unscored():
     g = act.answer_group
-    assert g("bathing") == g("supporting_in_water") == "bath" and g("burping") == g("feeding") == "feeding"
+    assert g("bathing") == g("supporting_in_water") == "bath" and g("burping") == g("feeding") == "mealtime"
     assert g("chores") == g("walking") == g("") == "unscored"
 
 
@@ -595,25 +596,30 @@ def test_tracks_of_another_session_are_not_used(tmp_path):
 
 
 # ----------------------------------------------------------------------------------- answers --
-def test_expected_answers():
-    assert [act.expected_answer(k) for k in ("holding", "changing", "feeding", "bathing", "supporting_in_water", "dressing",
+def test_scored_groups():
+    assert [act.scored_group(k) for k in ("holding", "changing", "feeding", "bathing", "supporting_in_water", "dressing",
                                              "drying", "soothing", "nearby", "burping", "chores", "")] == [
-        "holding", "changing", "feeding", "bath", "bath", "dressing_drying", "dressing_drying", "soothing", "nearby",
-        "feeding", None, None]
+        "holding", "changing", "mealtime", "bath", "bath", "dressing_drying", "dressing_drying", "soothing", "nearby",
+        "mealtime", None, None]
+    # owner 2026-12-17: feeding (喂奶) and burping (拍嗝) are two activities, mealtime (喂养) their category; the activity
+    # record still joins them into one activity it names "feeding", so that name is the mealtime group, which both agree with
+    assert act.AGREES["mealtime"] == ("feeding", "burping")
+    assert all(act.AGREES[g] == (g,) for g in act.AGREES if g != "mealtime")
 
 
 def test_the_reviewers_options_and_their_order():
-    assert [k for k, _ in act.KIND_OPTIONS] == ["holding", "changing", "feeding", "bath", "dressing_drying", "soothing",
+    assert [k for k, _ in act.KIND_OPTIONS] == ["holding", "changing", "feeding", "burping", "bath", "dressing_drying", "soothing",
                                                 "massage", "play", "cleaning",
                                                 "nearby", "not_with_baby", "wrong_person", "cant_tell"]
     assert all(label and not any(c in label for c in "她他") for _, label in act.KIND_OPTIONS)
     labels = dict(act.KIND_OPTIONS)  # owner 2026-12-17: "按摩/抚触, 玩耍，清洁护理"
     assert (labels["massage"], labels["play"], labels["cleaning"]) == ("按摩 / 抚触", "玩耍", "清洁护理")
+    assert (labels["feeding"], labels["burping"]) == ("喂奶", "拍嗝")  # owner 2026-12-17: two activities
 
 
 def test_each_answer_has_its_own_key_and_the_keys_from_before_are_unchanged():
     assert {k: key for k, _, key in act.options_data()} == {
-        "holding": "1", "changing": "2", "feeding": "3", "bath": "4", "dressing_drying": "5", "soothing": "6",
+        "holding": "1", "changing": "2", "feeding": "3", "burping": "r", "bath": "4", "dressing_drying": "5", "soothing": "6",
         "massage": "q", "play": "w", "cleaning": "e",
         "nearby": "7", "not_with_baby": "8", "wrong_person": "9", "cant_tell": "0"}
     assert [o[:2] for o in act.options_data()] == [list(o) for o in act.KIND_OPTIONS]  # the buttons' order and wording
@@ -621,7 +627,8 @@ def test_each_answer_has_its_own_key_and_the_keys_from_before_are_unchanged():
 
 def test_the_answers_the_system_has_no_name_for_are_the_ones_no_name_agrees_with():
     assert act.NO_NAME == ["massage", "play", "cleaning"]
-    named = {act.expected_answer(k) for k in act._EXPECTED}
+    named = {a for agree in act.AGREES.values() for a in agree}
+    assert {act.scored_group(k) for k in act._GROUP} == set(act.AGREES)  # every scored group says which answers agree
     # every answer is exactly one of: one a system name agrees with, one about the box or the view, "not with the baby", or
     # one no system name agrees with
     for k in act.OPTION_KEYS:
@@ -636,7 +643,7 @@ def test_the_box_did_not_stay_on_one_person_option_says_what_it_means():
 
 # -------------------------------------------------------------------------------------- tally --
 def _it(i, did, kind, expected="auto"):
-    return {"i": i, "did": did, "kind": kind, "expected": act.expected_answer(kind) if expected == "auto" else expected}
+    return {"i": i, "did": did, "kind": kind, "expected": act.scored_group(kind) if expected == "auto" else expected}
 
 
 def _unit(did, items, pulled_by_kind):
@@ -663,8 +670,8 @@ def test_a_units_overall_share_weighs_each_kind_by_its_volume_and_has_no_bound()
     items = [_it(i, "73", "holding") for i in range(10)] + [_it(10 + i, "73", "burping") for i in range(10)]
     answers = {str(i): ("holding" if i < 5 else "feeding") for i in range(10)} | {str(10 + i): "feeding" for i in range(10)}
     t = act.tally(_unit("73", items, {"holding": 90, "feeding": 6, "burping": 4}), {"answers": answers})
-    assert t["per_kind"]["holding"]["agree"] == 5 and t["per_kind"]["feeding"]["agree"] == 10
-    assert t["per_kind"]["holding"]["volume"] == 90 and t["per_kind"]["feeding"]["volume"] == 10  # burping counts as feeding
+    assert t["per_kind"]["holding"]["agree"] == 5 and t["per_kind"]["mealtime"]["agree"] == 10
+    assert t["per_kind"]["holding"]["volume"] == 90 and t["per_kind"]["mealtime"]["volume"] == 10  # both are mealtime
     assert t["overall"]["rate"] == pytest.approx(0.9 * 0.5 + 0.1 * 1.0)  # not the plain 15 / 20
     assert "weighted by volume, no bound" in t["overall"]["text"] and "lower" not in t["overall"]
 
@@ -672,7 +679,7 @@ def test_a_units_overall_share_weighs_each_kind_by_its_volume_and_has_no_bound()
 def test_the_volume_with_no_scored_answer_is_reported():
     items = [_it(0, "73", "holding"), _it(1, "73", "feeding")]
     t = act.tally(_unit("73", items, {"holding": 50, "feeding": 50, "chores": 100}), {"answers": {"0": "holding"}})
-    assert t["overall"]["rate"] == 1.0 and t["per_kind"]["feeding"]["scored"] == 0 and t["per_kind"]["feeding"]["lower"] is None
+    assert t["overall"]["rate"] == 1.0 and t["per_kind"]["mealtime"]["scored"] == 0 and t["per_kind"]["mealtime"]["lower"] is None
     assert (t["overall"]["covered"], t["overall"]["total"]) == (50, 200)
     assert "50 of 200" in t["overall"]["text"]
 
@@ -706,11 +713,45 @@ def test_an_answer_the_system_has_no_name_for_counts_against_its_name_unless_tha
                "4": ["massage"], "5": ["play"], "6": ["cant_tell"]}  # clip 7 unanswered
     t = act.tally(_unit("73", items, {"holding": 10, "feeding": 2, "chores": 1}), {"answers": answers})
     assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (2, 4)
-    assert (t["per_kind"]["feeding"]["agree"], t["per_kind"]["feeding"]["scored"]) == (0, 1)
+    assert (t["per_kind"]["mealtime"]["agree"], t["per_kind"]["mealtime"]["scored"]) == (0, 1)
     # counted over every clip answered with what the person did, the unscored name's clip included
     assert t["no_name"] == {"counts": {"massage": 3, "play": 2, "cleaning": 1}, "of": 6}
     text = act.no_name_text(t["no_name"])
     assert "按摩 / 抚触 3 · 玩耍 2 · 清洁护理 1, of 6 answered clips" in text and "against the system's name" in text
+
+
+def test_mealtime_agrees_with_feeding_burping_or_both_and_old_units_pool_with_new_ones():
+    new = _unit("73", [_it(i, "73", "feeding") for i in range(4)], {"feeding": 8, "burping": 2})
+    ans_new = {"0": ["feeding"], "1": ["burping"], "2": ["feeding", "burping"], "3": ["holding"]}
+    lists = {str(i): act.ANSWER_LIST for i in range(4)}
+    t = act.tally(new, {"answers": ans_new, "lists": lists})
+    m = t["per_kind"]["mealtime"]
+    assert (m["agree"], m["scored"], m["volume"]) == (3, 4, 10)
+    assert t["split"] == {"mealtime": {"of": 4, "counts": {"feeding": 2, "burping": 2}, "before": 0}}
+    # a unit frozen before 2026-12-17 names the group "feeding": it reads as mealtime, with that day's volume
+    old = _unit("74", [_it(0, "74", "feeding", expected="feeding"), _it(1, "74", "burping", expected="feeding")],
+                {"feeding": 5})
+    ans_old = {"0": "feeding", "1": ["feeding"]}  # saved while 喂奶 / 拍嗝 was one answer: no list number
+    t_old = act.tally(old, {"answers": ans_old})
+    m = t_old["per_kind"]["mealtime"]
+    assert set(t_old["per_kind"]) == {"mealtime"} and (m["agree"], m["scored"], m["volume"]) == (2, 2, 5)
+    assert t_old["overall"]["rate"] == 1.0
+    assert t_old["split"] == {"mealtime": {"of": 0, "counts": {"feeding": 0, "burping": 0}, "before": 2}}
+    p = act.pooled([(new, {"answers": ans_new, "lists": lists}), (old, {"answers": ans_old})])
+    assert set(p["per_kind"]) == {"mealtime"} and p["per_kind"]["mealtime"]["boards"] == 2
+    assert p["split"] == {"mealtime": {"of": 4, "counts": {"feeding": 2, "burping": 2}, "before": 2}}
+    text = act.split_text(p["split"])
+    assert "Mealtime (喂养) clips, which 喂奶 and 拍嗝 both agree with: 喂奶 2 · 拍嗝 2, of 4 scored clips" in text
+    assert "2 more were answered while 喂奶 / 拍嗝 was one answer" in text
+
+
+def test_results_count_feeding_and_burping_and_a_burp_on_an_old_unit_is_no_miss():
+    fz = _unit("74", [_it(0, "74", "feeding", expected="feeding"), _it(1, "74", "feeding", expected="feeding")],
+               {"feeding": 5})
+    mk = {"answers": {"0": ["burping"], "1": ["holding"]}, "lists": {"0": act.ANSWER_LIST, "1": act.ANSWER_LIST}}
+    page = html.unescape(act.results_html("5_2026-12-14_74", fz, mk))
+    assert "<td>1</td><td>feeding</td>" not in page and "<td>2</td><td>feeding</td><td>holding</td>" in page
+    assert "喂奶 0 · 拍嗝 1, of 2 scored clips" in page
 
 
 def test_pooled_units_add_up_the_answers_the_system_has_no_name_for():
@@ -726,7 +767,7 @@ def _pool(*units):
 
 def _answered(did, kind, scored, right, volume):
     items = [_it(i, did, kind) for i in range(scored)]
-    exp = act.expected_answer(kind)
+    exp = act.AGREES[act.scored_group(kind)][0]
     return _unit(did, items, {kind: volume}), {str(i): (exp if i < right else "soothing") for i in range(scored)}
 
 
@@ -761,7 +802,7 @@ def test_a_day_with_nothing_scored_does_not_count_for_its_cell():
 
 def test_a_kind_on_one_board_only_is_that_boards_rate():
     p = _pool(_answered("73", "holding", 10, 5, 100), _answered("74", "feeding", 10, 10, 50))
-    assert p["per_kind"]["feeding"]["rate"] == 1.0 and p["per_kind"]["feeding"]["boards"] == 1
+    assert p["per_kind"]["mealtime"]["rate"] == 1.0 and p["per_kind"]["mealtime"]["boards"] == 1
     assert p["per_kind"]["holding"]["rate"] == 0.5
     assert p["overall"]["rate"] == pytest.approx((100 * 0.5 + 50 * 1.0) / 150)
 
@@ -831,11 +872,12 @@ REVIEW = {"Content-Type": "application/json", "X-Review": "1"}
 
 
 def _answer(base, i=None, answer=None, unit=UNIT, **more):
-    body = {k: v for k, v in (("i", i), ("answer", answer)) if v is not None} | more
+    body = {k: v for k, v in (("i", i), ("answer", answer)) if v is not None}
+    body = (body | {"list": act.ANSWER_LIST} if body else body) | more  # as the page sends it
     return _req(f"{base}/act/{unit}/marks", json.dumps(body).encode(), REVIEW, "POST")
 
 
-SECRET_KINDS = ("supporting_in_water", "burping", "chores")
+SECRET_KINDS = ("supporting_in_water", "bathing", "chores")  # names that are not also an answer
 
 
 def _serve(tmp_path, acts, media, files):
@@ -851,7 +893,7 @@ def _serve(tmp_path, acts, media, files):
 @pytest.fixture
 def served(tmp_path):
     acts = [activity(1, kind="supporting_in_water", start=1000, last=1100, tracks=((12, 1001.0),)),
-            activity(2, kind="burping", start=2000, last=2100, tracks=((13, 2001.0),)),
+            activity(2, kind="bathing", start=2000, last=2100, tracks=((13, 2001.0),)),
             activity(3, kind="holding", start=3000, last=3100, tracks=((14, 3001.0),),
                      away={"chores": 2}, actions={"chores": 1, "holding": 1})]
     media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
@@ -859,6 +901,30 @@ def served(tmp_path):
     httpd, args = _serve(tmp_path, acts, media, files)
     yield args
     httpd.shutdown()
+
+
+@pytest.fixture
+def served_meal(tmp_path):
+    """A unit whose clips the system named feeding and burping: the mealtime group."""
+    acts = [activity(1, kind="feeding", start=1000, last=1100, tracks=((12, 1001.0),)),
+            activity(2, kind="burping", start=2000, last=2100, tracks=((13, 2001.0),))]
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1010.0, ids=(12,)), frame(2010.0, ids=(13,))], start=900.0)}
+    httpd, args = _serve(tmp_path, acts, media, files)
+    yield args
+    httpd.shutdown()
+
+
+def test_feeding_and_burping_answered_on_the_page_are_counted_through_the_saved_file(served_meal):
+    base, root, _, fz = served_meal
+    assert {it["expected"] for it in fz["items"]} == {"mealtime"}
+    a, b = fz["items"]
+    assert _answer(base, a["i"], ["burping"])[0] == 200
+    assert _answer(base, b["i"], ["feeding", "burping"])[0] == 200
+    assert _answer(base, done=True)[0] == 200
+    for path in (f"/act/{UNIT}/results", "/act"):
+        text = html.unescape(_req(base + path)[1].decode())
+        assert "喂奶 1 · 拍嗝 2, of 2 scored clips." in text, path  # none left out: both were answered on today's page
 
 
 @pytest.fixture
@@ -896,7 +962,7 @@ def test_an_open_unit_serves_nothing_the_system_said(served):
                 continue  # the list's coverage table counts cut clips per unit; no clip is marked
             assert secret not in text, (path, secret)
     data = _data(next(t for p, t in seen if p == f"/act/{UNIT}"))
-    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "single", "items"} and data["n"] == 3 \
+    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "single", "list", "items"} and data["n"] == 3 \
         and data["done"] is False
     assert data["single"] == list(act.NOT_SCORED)  # which answers stand alone: the same on every unit
     assert data["has_blue"] is False   # no follow.json in this unit
@@ -968,7 +1034,7 @@ def test_an_answer_is_saved_atomically_and_a_later_one_replaces_it(served):
 
 def test_only_valid_answers_from_the_page_itself_are_saved(served):
     base, root, _, _ = served
-    ok = json.dumps({"i": 0, "answer": "holding"}).encode()
+    ok = json.dumps({"i": 0, "answer": ["holding"], "list": act.ANSWER_LIST}).encode()
     assert _req(f"{base}/act/{UNIT}/marks", ok, {"Content-Type": "application/json"}, "POST")[0] == 403  # no X-Review
     assert _req(f"{base}/act/{UNIT}/marks", ok, REVIEW | {"Host": "evil.example"}, "POST")[0] == 403
     assert _answer(base, 0, "bathing")[0] == 400  # the system's word, not one of the choices
@@ -1036,9 +1102,23 @@ def test_cant_tell_and_the_box_answer_stand_alone_and_odd_sets_are_refused(serve
         assert _answer(base, 0, bad)[0] == 400, bad
     assert not (root / "act" / UNIT / "act_marks.json").exists()
     assert _answer(base, 0, ["cant_tell"])[0] == 200 and _answer(base, 1, ["wrong_person"])[0] == 200  # alone they save
-    assert _answer(base, 2, "bath")[0] == 200  # a page from before this version sends one answer: one tick
-    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"0": ["cant_tell"], "1": ["wrong_person"],
-                                                                          "2": ["bath"]}
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"0": ["cant_tell"], "1": ["wrong_person"]}
+
+
+def test_an_answer_from_a_page_with_an_older_list_of_answers_is_refused_and_says_reload(served):
+    base, root, _, _ = served
+    unit = root / "act" / UNIT
+    for old in ({"i": 0, "answer": "feeding"}, {"i": 0, "answer": ["feeding"]}, {"i": 0, "answer": ["feeding"], "list": 2}):
+        code, body, _ = _req(f"{base}/act/{UNIT}/marks", json.dumps(old).encode(), REVIEW, "POST")
+        assert code == 400 and "reload" in body.decode(), old
+    assert not (unit / "act_marks.json").exists()
+    assert _answer(base, 0, ["burping"])[0] == 200
+    m = json.loads((unit / "act_marks.json").read_text())
+    assert m["answers"] == {"0": ["burping"]} and m["lists"] == {"0": act.ANSWER_LIST}
+    assert json.loads((unit / "act_marks.log").read_text().splitlines()[-1])["list"] == act.ANSWER_LIST
+    assert _answer(base, 0, [])[0] == 200  # unticking the last clears the clip and its list number
+    assert json.loads((unit / "act_marks.json").read_text())["lists"] == {}
+    assert _answer(base, done=True)[0] == 200  # marking done needs no list: it changes no answer
 
 
 def test_the_new_answers_save_like_the_others(served):
@@ -1069,7 +1149,8 @@ def test_results_say_how_often_several_answers_were_ticked_and_the_rule(served):
     assert "2 of 3 scored clips" in text and "1 of the 2 agreeing clips" in text
     assert "one of the answers ticked" in text
     assert "soothing + nearby" in text  # where the answer differed: every tick, in the buttons' order
-    assert "unless the system's name was ticked too" in text
+    assert "unless an answer matching the system's name was ticked too" in text
+    assert "喂奶 and 拍嗝 both match the system's feeding activity" in text
     assert "按摩 / 抚触 0 · 玩耍 0 · 清洁护理 0, of 3 answered clips" in text
     page = html.unescape(_req(f"{base}/act")[1].decode())
     assert "2 of 3 scored clips" in page and "1 of the 2 agreeing clips" in page and "one of the answers ticked" in page
@@ -1096,9 +1177,18 @@ def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_sc
     assert "Tick every answer that fits" in page
     words = page.lower().replace("system-ui", "")  # the font's name
     assert "agree" not in words and "system" not in words and "one of the answers ticked" not in page
-    assert "no name" not in words
+    assert "no name" not in words and "mealtime" not in words  # nor the category the system's name falls in
     assert "the key in front of an answer ticks or unticks it" in page
     assert _data(page)["single"] == ["cant_tell", "wrong_person"]
+
+
+def test_the_review_page_of_a_unit_with_a_mealtime_clip_says_nothing_about_its_group():
+    part = {"video_url": "v", "clip_from": 0, "clip_to": 10, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
+    fz = {"day": DAY, "items": [{"i": 0, "kind": "feeding", "expected": "mealtime", "parts": [part]},
+                                {"i": 1, "kind": "burping", "expected": "feeding", "parts": [part]}]}
+    data = act.page_data("5_2026-12-14_74", fz)
+    for text in (json.dumps(data), act.night_html(data)):
+        assert "mealtime" not in text and "喂养" not in text and '"expected"' not in text
 
 def test_pages_refuse_a_foreign_host_name(served):
     base, *_ = served
@@ -1364,7 +1454,7 @@ def test_an_answer_needs_a_plain_content_length(served):
         code, body = _post_raw(base, path, headers)  # a server that tried to read would wait for bytes that never come
         assert code == 400 and "Content-Length" in json.loads(body)["error"], bad
     assert not (root / "act" / UNIT / "act_marks.json").exists()
-    ok = json.dumps({"i": 0, "answer": "holding"}).encode()
+    ok = json.dumps({"i": 0, "answer": ["holding"], "list": act.ANSWER_LIST}).encode()
     assert _post_raw(base, path, base_headers | {"Content-Length": str(len(ok))}, ok)[0] == 200  # the control
 
 
@@ -1616,13 +1706,15 @@ def test_ticks_save_one_at_a_time_as_whole_sets_and_the_clip_stays_until_the_rev
 @needs_node
 def test_each_button_shows_its_key_and_letters_tick_the_new_answers_but_browser_shortcuts_do_not(tmp_path):
     out = _player(tmp_path, "keys", [(995, 1800)])
-    assert out["labels"] == ["1. 抱着宝宝", "2. 换尿布", "3. 喂奶 / 拍嗝", "4. 洗澡 / 水中扶抱", "5. 穿衣 / 擦干", "6. 安抚",
+    assert out["lists"] and set(out["lists"]) == {act.ANSWER_LIST}  # every answer carries the page's list number
+    assert out["labels"] == ["1. 抱着宝宝", "2. 换尿布", "3. 喂奶", "R. 拍嗝", "4. 洗澡 / 水中扶抱", "5. 穿衣 / 擦干", "6. 安抚",
                              "Q. 按摩 / 抚触", "W. 玩耍", "E. 清洁护理", "7. 只是在宝宝身边", "8. 没有和宝宝在一起",
                              "9. " + dict(act.KIND_OPTIONS)["wrong_person"], "0. 看不清"]
     assert out["bodies"] == [["massage"], ["massage", "play"], ["massage", "play", "cleaning"],
                              ["holding", "massage", "play", "cleaning"],  # Ctrl+W, Cmd+1, Alt+E and a name typed: nothing
-                             ["holding", "massage", "play", "cleaning", "nearby"],
-                             ["holding", "massage", "play", "cleaning", "nearby", "not_with_baby"],
+                             ["holding", "burping", "massage", "play", "cleaning"],
+                             ["holding", "burping", "massage", "play", "cleaning", "nearby"],
+                             ["holding", "burping", "massage", "play", "cleaning", "nearby", "not_with_baby"],
                              ["wrong_person"], ["cant_tell"]]
 
 
