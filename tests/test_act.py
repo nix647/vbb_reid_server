@@ -604,8 +604,28 @@ def test_expected_answers():
 
 def test_the_reviewers_options_and_their_order():
     assert [k for k, _ in act.KIND_OPTIONS] == ["holding", "changing", "feeding", "bath", "dressing_drying", "soothing",
+                                                "massage", "play", "cleaning",
                                                 "nearby", "not_with_baby", "wrong_person", "cant_tell"]
     assert all(label and not any(c in label for c in "她他") for _, label in act.KIND_OPTIONS)
+    labels = dict(act.KIND_OPTIONS)  # owner 2026-12-17: "按摩/抚触, 玩耍，清洁护理"
+    assert (labels["massage"], labels["play"], labels["cleaning"]) == ("按摩 / 抚触", "玩耍", "清洁护理")
+
+
+def test_each_answer_has_its_own_key_and_the_keys_from_before_are_unchanged():
+    assert {k: key for k, _, key in act.options_data()} == {
+        "holding": "1", "changing": "2", "feeding": "3", "bath": "4", "dressing_drying": "5", "soothing": "6",
+        "massage": "q", "play": "w", "cleaning": "e",
+        "nearby": "7", "not_with_baby": "8", "wrong_person": "9", "cant_tell": "0"}
+    assert [o[:2] for o in act.options_data()] == [list(o) for o in act.KIND_OPTIONS]  # the buttons' order and wording
+
+
+def test_the_answers_the_system_has_no_name_for_are_the_ones_no_name_agrees_with():
+    assert act.NO_NAME == ["massage", "play", "cleaning"]
+    named = {act.expected_answer(k) for k in act._EXPECTED}
+    # every answer is exactly one of: one a system name agrees with, one about the box or the view, "not with the baby", or
+    # one no system name agrees with
+    for k in act.OPTION_KEYS:
+        assert [k in named, k in act.NOT_SCORED, k == "not_with_baby", k in act.NO_NAME].count(True) == 1, k
 
 
 def test_the_box_did_not_stay_on_one_person_option_says_what_it_means():
@@ -678,6 +698,27 @@ def test_an_old_single_answer_reads_as_one_tick_and_an_odd_one_as_unanswered():
     t = act.tally(_unit("73", items, {"holding": 10}), {"answers": answers})
     assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (1, 1)
     assert (t["unanswered"], t["cant_tell"], t["wrong_person"]) == (5, 1, 1)
+
+def test_an_answer_the_system_has_no_name_for_counts_against_its_name_unless_that_name_is_ticked_too():
+    items = [_it(i, "73", "holding") for i in range(4)] + [_it(4, "73", "feeding"), _it(5, "73", "chores"),
+                                                           _it(6, "73", "holding"), _it(7, "73", "holding")]
+    answers = {"0": ["massage"], "1": ["holding", "massage"], "2": ["play", "cleaning"], "3": ["holding"],
+               "4": ["massage"], "5": ["play"], "6": ["cant_tell"]}  # clip 7 unanswered
+    t = act.tally(_unit("73", items, {"holding": 10, "feeding": 2, "chores": 1}), {"answers": answers})
+    assert (t["per_kind"]["holding"]["agree"], t["per_kind"]["holding"]["scored"]) == (2, 4)
+    assert (t["per_kind"]["feeding"]["agree"], t["per_kind"]["feeding"]["scored"]) == (0, 1)
+    # counted over every clip answered with what the person did, the unscored name's clip included
+    assert t["no_name"] == {"counts": {"massage": 3, "play": 2, "cleaning": 1}, "of": 6}
+    text = act.no_name_text(t["no_name"])
+    assert "按摩 / 抚触 3 · 玩耍 2 · 清洁护理 1, of 6 answered clips" in text and "against the system's name" in text
+
+
+def test_pooled_units_add_up_the_answers_the_system_has_no_name_for():
+    a = (_unit("73", [_it(0, "73", "holding"), _it(1, "73", "holding")], {"holding": 5}),
+         {"0": ["holding", "play"], "1": ["cant_tell"]})
+    b = (_unit("74", [_it(0, "74", "bathing")], {"bathing": 5}), {"0": ["cleaning", "bath"]})
+    assert _pool(a, b)["no_name"] == {"counts": {"massage": 0, "play": 1, "cleaning": 1}, "of": 2}
+
 
 def _pool(*units):
     return act.pooled([(fz, {"answers": ans}) for fz, ans in units])
@@ -889,6 +930,7 @@ def test_the_page_offers_every_option_and_each_clip(served):
     page = _req(f"{base}/act/{UNIT}")[1].decode()
     data = _data(page)
     assert [o[0] for o in data["options"]] == [k for k, _ in act.KIND_OPTIONS]
+    assert data["options"] == act.options_data()  # each answer comes with the key that ticks it
     assert [it["i"] for it in data["items"]] == [0, 1, 2]
     assert [it["parts"][0]["video"] for it in data["items"]] == [f"/act/{UNIT}/video/{i}/0" for i in (0, 1, 2)]
     assert "<script src" not in page and "http://" not in page.replace("http://www.w3.org", "")  # nothing external
@@ -999,6 +1041,15 @@ def test_cant_tell_and_the_box_answer_stand_alone_and_odd_sets_are_refused(serve
                                                                           "2": ["bath"]}
 
 
+def test_the_new_answers_save_like_the_others(served):
+    base, root, _, _ = served
+    assert _answer(base, 0, ["cleaning", "holding", "massage"])[0] == 200
+    assert _answer(base, 1, ["play"])[0] == 200
+    assert _answer(base, 2, ["play", "cant_tell"])[0] == 400  # 看不清 still stands alone
+    assert json.loads(_req(f"{base}/act/{UNIT}/marks")[1])["answers"] == {"0": ["holding", "massage", "cleaning"],
+                                                                          "1": ["play"]}
+
+
 def test_saved_answers_are_read_as_sets_whatever_shape_they_were_saved_in(served):
     base, root, _, _ = served
     (root / "act" / UNIT / "act_marks.json").write_text(
@@ -1019,8 +1070,24 @@ def test_results_say_how_often_several_answers_were_ticked_and_the_rule(served):
     assert "one of the answers ticked" in text
     assert "soothing + nearby" in text  # where the answer differed: every tick, in the buttons' order
     assert "unless the system's name was ticked too" in text
+    assert "按摩 / 抚触 0 · 玩耍 0 · 清洁护理 0, of 3 answered clips" in text
     page = html.unescape(_req(f"{base}/act")[1].decode())
     assert "2 of 3 scored clips" in page and "1 of the 2 agreeing clips" in page and "one of the answers ticked" in page
+    assert "按摩 / 抚触 0 · 玩耍 0 · 清洁护理 0, of 3 answered clips" in page
+
+
+def test_results_count_the_answers_the_system_has_no_name_for(served):
+    base, _, _, fz = served
+    a, b, c = fz["items"]
+    assert _answer(base, a["i"], [a["expected"], "massage"])[0] == 200   # agrees: the system's name is ticked too
+    assert _answer(base, b["i"], ["play"])[0] == 200                     # differs: only an answer the system has no name for
+    assert _answer(base, c["i"], ["cant_tell"])[0] == 200
+    assert _answer(base, done=True)[0] == 200
+    text = html.unescape(_req(f"{base}/act/{UNIT}/results")[1].decode())
+    assert "按摩 / 抚触 1 · 玩耍 1 · 清洁护理 0, of 2 answered clips" in text
+    assert "<td>play</td>" in text  # where the answer differed
+    page = html.unescape(_req(f"{base}/act")[1].decode())
+    assert "按摩 / 抚触 1 · 玩耍 1 · 清洁护理 0, of 2 answered clips" in page
 
 
 def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_scored(served):
@@ -1029,6 +1096,8 @@ def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_sc
     assert "Tick every answer that fits" in page
     words = page.lower().replace("system-ui", "")  # the font's name
     assert "agree" not in words and "system" not in words and "one of the answers ticked" not in page
+    assert "no name" not in words
+    assert "the key in front of an answer ticks or unticks it" in page
     assert _data(page)["single"] == ["cant_tell", "wrong_person"]
 
 def test_pages_refuse_a_foreign_host_name(served):
@@ -1493,12 +1562,11 @@ PLAYER_NODE = shutil.which("node")
 HARNESS = Path(__file__).with_name("player_harness.js")
 
 
-def _player(tmp_path, scenario, parts, n_items=1, options=None):
+def _player(tmp_path, scenario, parts, n_items=1):
     """Run the page's own script against the fake video of ``player_harness.js``; -> its JSON answer."""
     data = act.page_data("5_2026-11-27_73", {"day": DAY, "items": [{"i": i, "parts": [
         {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
         for j, (a, b) in enumerate(parts)]} for i in range(n_items)]})
-    data["options"] = [list(o) for o in options] if options else [["holding", "x"]]
     page = act.night_html(data)
     script = tmp_path / "player.js"
     script.write_text(page.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
@@ -1536,7 +1604,7 @@ def test_the_player_still_goes_on_from_part_to_part_and_replays(tmp_path):
 
 @needs_node
 def test_ticks_save_one_at_a_time_as_whole_sets_and_the_clip_stays_until_the_reviewer_moves_on(tmp_path):
-    out = _player(tmp_path, "ticks", [(995, 1800)], n_items=2, options=act.KIND_OPTIONS)
+    out = _player(tmp_path, "ticks", [(995, 1800)], n_items=2)
     assert out["posted_while_first_waits"] == 1  # the second tick waits for the first save: they cannot arrive out of order
     assert out["bodies"] == [["holding"], ["holding", "feeding"], ["wrong_person"], ["holding"], [], ["holding"]]
     assert out["src"].endswith("/video/0/0")  # ticking never jumps to the next clip
@@ -1546,8 +1614,21 @@ def test_ticks_save_one_at_a_time_as_whole_sets_and_the_clip_stays_until_the_rev
 
 
 @needs_node
+def test_each_button_shows_its_key_and_letters_tick_the_new_answers_but_browser_shortcuts_do_not(tmp_path):
+    out = _player(tmp_path, "keys", [(995, 1800)])
+    assert out["labels"] == ["1. 抱着宝宝", "2. 换尿布", "3. 喂奶 / 拍嗝", "4. 洗澡 / 水中扶抱", "5. 穿衣 / 擦干", "6. 安抚",
+                             "Q. 按摩 / 抚触", "W. 玩耍", "E. 清洁护理", "7. 只是在宝宝身边", "8. 没有和宝宝在一起",
+                             "9. " + dict(act.KIND_OPTIONS)["wrong_person"], "0. 看不清"]
+    assert out["bodies"] == [["massage"], ["massage", "play"], ["massage", "play", "cleaning"],
+                             ["holding", "massage", "play", "cleaning"],  # Ctrl+W, Cmd+1, Alt+E and a name typed: nothing
+                             ["holding", "massage", "play", "cleaning", "nearby"],
+                             ["holding", "massage", "play", "cleaning", "nearby", "not_with_baby"],
+                             ["wrong_person"], ["cant_tell"]]
+
+
+@needs_node
 def test_a_save_that_fails_stays_in_sight_holds_up_done_and_a_re_read_keeps_newer_ticks(tmp_path):
-    out = _player(tmp_path, "fail", [(995, 1800)], n_items=2, options=act.KIND_OPTIONS)
+    out = _player(tmp_path, "fail", [(995, 1800)], n_items=2)
     assert "Not saved" in out["after_fail"] and "clip 1" in out["after_fail"]
     assert "Not saved" in out["after_other_save"] and "clip 1" in out["after_other_save"]  # a later save elsewhere hides nothing
     assert out["done_refused"] is True and "clip 1" in out["after_done"]  # the unit is not closed over a change that did not save

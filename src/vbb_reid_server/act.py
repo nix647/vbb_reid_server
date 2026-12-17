@@ -48,8 +48,9 @@ from zoneinfo import ZoneInfo
 from .metrics import cp_lower
 from .verify import _STYLE, IMAGE_PREFIX, MAX_POST, _atomic_json, _js
 
-# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is. Any of the first eight
+# The reviewer's answers, in the order the buttons show. Wording is neutral about who the person is. Any of the first eleven
 # can be ticked together (owner 2026-12-17: "one activity may be judged in different ways"); the last two stand alone.
+# 按摩 / 抚触, 玩耍 and 清洁护理: owner 2026-12-17.
 KIND_OPTIONS: list[tuple[str, str]] = [
     ("holding", "抱着宝宝"),
     ("changing", "换尿布"),
@@ -57,6 +58,9 @@ KIND_OPTIONS: list[tuple[str, str]] = [
     ("bath", "洗澡 / 水中扶抱"),
     ("dressing_drying", "穿衣 / 擦干"),
     ("soothing", "安抚"),
+    ("massage", "按摩 / 抚触"),
+    ("play", "玩耍"),
+    ("cleaning", "清洁护理"),
     ("nearby", "只是在宝宝身边"),
     ("not_with_baby", "没有和宝宝在一起"),
     ("wrong_person", "框没有一直框住同一个人（红框或蓝框：空框、跟丢、跳到别人身上）"),
@@ -67,6 +71,14 @@ NOT_SCORED = ("cant_tell", "wrong_person")  # the answer says nothing about the 
 _EXPECTED = {"holding": "holding", "changing": "changing", "feeding": "feeding", "bathing": "bath",
              "supporting_in_water": "bath", "dressing": "dressing_drying", "drying": "dressing_drying",
              "soothing": "soothing", "nearby": "nearby", "burping": "feeding"}
+# Answers no name of the system's agrees with: ticked like the others, and a clip ticked only with them counts against the
+# system's name. How often each is ticked says whether the camera should learn it. Worked out from the lists above, so an
+# answer leaves this list once a system name maps to it.
+NO_NAME = [k for k in OPTION_KEYS if k not in _EXPECTED.values() and k not in NOT_SCORED and k != "not_with_baby"]
+# The key that ticks each answer, shown in front of it on the page. 1-9 and 0 tick what they ticked before 2026-12-17, so a
+# reviewer's habits still hold; the answers added that day take Q, W and E.
+KEYS = {"holding": "1", "changing": "2", "feeding": "3", "bath": "4", "dressing_drying": "5", "soothing": "6",
+        "massage": "q", "play": "w", "cleaning": "e", "nearby": "7", "not_with_baby": "8", "wrong_person": "9", "cant_tell": "0"}
 
 MARGIN_S = 5            # footage kept before an activity's start and after its last second
 MIN_PER_KIND = 3        # per board, up to this many of each answer group are drawn (while there is room) before the rest is filled
@@ -99,6 +111,11 @@ def ticks(a) -> list[str] | None:
     if len(a) > 1 and any(k in NOT_SCORED for k in a):
         return None
     return [k for k in OPTION_KEYS if k in a]
+
+
+def options_data() -> list[list[str]]:
+    """The answers as the page receives them: ``[answer, label, key]``, in the buttons' order."""
+    return [[k, label, KEYS[k]] for k, label in KIND_OPTIONS]
 
 
 def expected_answer(kind) -> str | None:
@@ -541,11 +558,14 @@ def tally(frozen: dict, marks: dict) -> dict:
     board, one day and one group the drawn clips are a uniform random subset of those that had a recording, and each still
     agrees or not, so it holds for that row, and only there. The overall share weighs each scored group by its pulled volume
     that day and has no bound; ``covered`` of ``total`` pulled activities are of a scored group. ``ticks``: of the scored
-    clips, how many had several ticks, and of the agreeing ones (more ticks make agreeing easier)."""
+    clips, how many had several ticks, and of the agreeing ones (more ticks make agreeing easier). ``no_name``: how many of the
+    clips answered with what the person did (every answer but ``cant_tell`` and ``wrong_person``, whatever the system's name)
+    had each answer of ``NO_NAME`` ticked."""
     answers = marks.get("answers") or {}
     kinds: dict[str, list[int]] = {}
     out = {"cant_tell": 0, "wrong_person": 0, "not_with_baby": 0, "unscored": 0, "unanswered": 0}
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
+    nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
     unscored_kinds: dict[str, int] = defaultdict(int)
     for it in frozen["items"]:
         exp = it.get("expected")
@@ -561,6 +581,9 @@ def tally(frozen: dict, marks: dict) -> dict:
         if a[0] in NOT_SCORED:  # ``ticks`` keeps these alone
             out[a[0]] += 1
             continue
+        nn["of"] += 1
+        for k in NO_NAME:
+            nn["counts"][k] += k in a
         if "not_with_baby" in a:
             out["not_with_baby"] += 1
         if exp is None:
@@ -584,13 +607,23 @@ def tally(frozen: dict, marks: dict) -> dict:
     else:
         rate, text = None, f"Overall agreement: nothing scored yet ({total} activities pulled)"
     return {"did": frozen.get("did"), "per_kind": per_kind, **out, "unscored_kinds": dict(sorted(unscored_kinds.items())),
-            "ticks": tk, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+            "ticks": tk, "no_name": nn, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
 
 
 def ticks_text(tk: dict) -> str:
     """How much the agreement leans on several ticks, and the rule that makes it lean."""
     return (f"Several answers ticked: {tk['several']} of {tk['scored']} scored clips, and {tk['agree_several']} of the "
             f"{tk['agree']} agreeing clips. A clip agrees when the system's name is one of the answers ticked for it.")
+
+
+def no_name_text(nn: dict) -> str:
+    """How often the answers the system has no name for were ticked."""
+    if not NO_NAME:
+        return ""
+    labels = dict(KIND_OPTIONS)
+    counts = " · ".join(f"{labels[k]} {nn['counts'][k]}" for k in NO_NAME)
+    return (f"Answers the system has no name for: {counts}, of {nn['of']} answered clips (看不清 and the box answer left "
+            f"out). A clip ticked only with these counts against the system's name.")
 
 
 def pooled(units: list[tuple[dict, dict]]) -> dict:
@@ -603,11 +636,15 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
     cells: dict[tuple, dict] = {}
     grand = 0
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
+    nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
     for fz, mk in units:
         t = tally(fz, mk)
         grand += t["overall"]["total"]
         for k in tk:
             tk[k] += t["ticks"][k]
+        nn["of"] += t["no_name"]["of"]
+        for k in NO_NAME:
+            nn["counts"][k] += t["no_name"]["counts"][k]
         did = str(fz.get("did"))
         vol, _ = _volumes(fz.get("counts"))
         for k in set(t["per_kind"]) | set(vol):
@@ -638,7 +675,8 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
                 f"check does not score, or a day, board and group with no scored answer).")
     else:
         rate, text = None, "Overall agreement: nothing scored yet"
-    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "overall": {"rate": rate, "text": text}}
+    return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "no_name": nn,
+            "overall": {"rate": rate, "text": text}}
 
 
 # ------------------------------------------------------------------------------------- the store --
@@ -809,7 +847,7 @@ def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None
         for j, p in enumerate(it["parts"])]} for it in fz["items"]]
     has_blue = any(len(e) == 5 for it in items for p in it["parts"] for e in p["blue"])
     return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done), "has_blue": has_blue,
-            "options": [list(o) for o in KIND_OPTIONS], "single": list(NOT_SCORED), "items": items}
+            "options": options_data(), "single": list(NOT_SCORED), "items": items}
 
 
 def _pct(x) -> str:
@@ -894,6 +932,7 @@ unit takes no more answers.</p>
 <table><tr><th>group</th><th>agreeing (weighted by volume, no bound)</th><th>boards</th><th>pulled</th></tr>{kind_rows}</table>
 <p><b>{e(p['overall']['text'])}</b></p>
 <p>{e(ticks_text(p['ticks']))}</p>
+<p>{e(no_name_text(p['no_name']))}</p>
 <p class=muted>{e(_POOL_NOTE)}</p>
 </main></body></html>"""
 
@@ -917,6 +956,7 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
 <body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
 <p><b>{e(t['overall']['text'])}</b></p>
 <p>{e(ticks_text(t['ticks']))}</p>
+<p>{e(no_name_text(t['no_name']))}</p>
 <p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
 <h3>What became of the day</h3>
 <table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
@@ -955,7 +995,7 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 Tick every answer that fits: more than one when what the person does can be read more than one way. Then move on with
 "Next".
 If the box stays on one person, answer by what THAT person is doing, even if someone else is doing the care.
-If the box is empty, loses the person or jumps to someone else, use the answer about the box ("看不清" and the box answer stand alone). Keys: 1–9 and 0 tick or untick an answer,
+If the box is empty, loses the person or jumps to someone else, use the answer about the box ("看不清" and the box answer stand alone). Keys: the key in front of an answer ticks or unticks it,
 ← → move, space replays.</p>
 <p class="muted" id="bluenote" hidden>Where the board lost the person between two <span class="red">red boxes</span>, a
 <span class="blue">blue box</span> may carry on: a computer followed the same person there. Read the red and the blue box as one box.</p>
@@ -979,7 +1019,7 @@ function item(){ return D.items[cur]; }
 function P(){ return item().parts[part]; }  // a clip over a recording's end goes on in the next one: its parts, in order
 D.items.forEach(it => it.parts.forEach(p => { p.boxes.sort((a, b) => a[0] - b[0]); p.blue.sort((a, b) => a[0] - b[0]); }));
 if (D.has_blue) $("bluenote").hidden = false;
-D.options.forEach((o, k) => { const b = document.createElement("button"); b.textContent = (k < 9 ? k + 1 : 0) + ". " + o[1]; b.dataset.v = o[0];
+D.options.forEach(o => { const b = document.createElement("button"); b.textContent = o[2].toUpperCase() + ". " + o[1]; b.dataset.v = o[0];
   b.onclick = () => { b.blur(); toggle(o[0]); }; $("choices").appendChild(b); });
 [1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
   b.onclick = () => { rate = r; v.playbackRate = r; marks(); }; $("rates").appendChild(b); });
@@ -1074,7 +1114,8 @@ try { $("reviewer").value = localStorage.getItem("reviewer") || ""; } catch (e) 
 document.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT") return; const k = ev.key;
   if (k === "ArrowLeft") return $("prev").onclick(); if (k === "ArrowRight") return $("next").onclick();
   if (k === " ") { ev.preventDefault(); return replay(); }
-  if (/^[0-9]$/.test(k)) { const o = D.options[k === "0" ? 9 : Number(k) - 1]; if (o) toggle(o[0]); } });
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;   // a browser shortcut (Ctrl+W, Cmd+1), not an answer
+  const o = D.options.find(o => o[2] === k.toLowerCase()); if (o) toggle(o[0]); });
 fetch("/act/" + D.night + "/marks").then(r => r.json()).then(m => { answers = m.answers || {}; if (!$("reviewer").value) $("reviewer").value = m.reviewer || "";
   loaded = true; const first = D.items.findIndex(it => !(String(it.i) in answers)); cur = first < 0 ? 0 : first; load();
   })

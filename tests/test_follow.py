@@ -538,7 +538,6 @@ def _player(tmp_path, blue, probes):
                                                     "frame_h": 1080, "no_box": False,
                                                     "boxes": [[99.5, 1, 2, 3, 4], [115.5, 5, 6, 7, 8]]}]}]}
     data = act.page_data(UNIT, fz, False, blue)
-    data["options"] = [["holding", "x"]]
     script = tmp_path / "player.js"
     script.write_text(act.night_html(data).split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
     out = subprocess.run([PLAYER_NODE, str(Path(__file__).with_name("player_harness.js")), str(script), "boxes",

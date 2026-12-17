@@ -101,6 +101,16 @@ const text = el => (el && el.textContent) || "";
     const last = posts()[posts().length - 1].body;
     out.last_post = { done: last.done };
     key("ArrowRight"); out.after_next = v.src;
+  } else if (scenario === "keys") {                 // each button shows its key; letters tick the new answers; shortcuts do not
+    out.labels = els.choices.children.map(b => b.textContent);
+    const shortcut = (k, mod) => docListeners.keydown({ key: k, [mod]: true, target: { tagName: "BODY" }, preventDefault() {} });
+    for (const k of ["q", "W", "e", "1"]) { key(k); await settle(); }   // W: with caps lock on
+    shortcut("w", "ctrlKey"); await settle();       // closing the tab is not an answer
+    shortcut("1", "metaKey"); await settle();       // nor is going to the first tab
+    shortcut("e", "altKey"); await settle();        // nor anything with Alt
+    docListeners.keydown({ key: "w", target: { tagName: "INPUT" }, preventDefault() {} }); await settle();   // typing a name
+    for (const k of ["7", "8", "9", "0"]) { key(k); await settle(); }
+    out.bodies = posts().filter(f => f.body && "answer" in f.body).map(f => f.body.answer);
   } else if (scenario === "fail") {                 // a save that fails: nothing hides it, done waits, a re-read keeps newer ticks
     key("1"); await settle();                       // clip 1: holding, saved
     fail.next = 1; key("3"); await settle(); await settle();   // feeding: this save fails; the page re-reads what is saved
