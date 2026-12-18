@@ -154,14 +154,18 @@ def _refs(tmp_path):
     return p
 
 
-def test_the_check_page_draws_from_promotions_and_corrections_alike(tmp_path):
+def test_the_check_page_draws_every_new_name_three_corrections_and_the_agreed_name(tmp_path):
     runs = tmp_path / "runs"
     _files(runs, "a" * 32, False,
            [(f"p{i}", "promote") for i in range(10)] + [(f"r{i}", "relabel") for i in range(10)] + [("same", "agree")])
     f = build_night(runs, _refs(tmp_path), tmp_path / "v", "3", "2026-11-06", n=20, log=lambda *_: None)
     data = json.loads(f.read_text())
-    sids = {it["sighting_id"] for it in data["items"]}
-    assert data["pool"] == 20 and sids == {f"p{i}" for i in range(10)} | {f"r{i}" for i in range(10)}
+    by_kind = {}
+    for it in data["items"]:
+        by_kind.setdefault(it["kind"], set()).add(it["sighting_id"])
+    assert data["pool"] == 21 and data["pool_by_kind"]["correction"] == 10
+    assert by_kind["fill"] == {f"p{i}" for i in range(10)} and by_kind["agree"] == {"same"}
+    assert len(by_kind["correction"]) == 3 and by_kind["correction"] <= {f"r{i}" for i in range(10)}
 
 
 def test_test_runs_draws_from_the_newest_dry_run_and_otherwise_from_the_real_one(tmp_path):
@@ -172,7 +176,8 @@ def test_test_runs_draws_from_the_newest_dry_run_and_otherwise_from_the_real_one
     f = build_night(runs, _refs(tmp_path), tmp_path / "t", "3", "2026-11-06", n=20, test_runs=True,
                     log=lambda *_: None)
     data = json.loads(f.read_text())
-    assert data["run_id"] == "c" * 32 and {it["sighting_id"] for it in data["items"]} == {f"dry{i}" for i in range(5)}
+    drawn = {it["sighting_id"] for it in data["items"]}  # the dry run's 5 corrections: up to 3 of them are drawn
+    assert data["run_id"] == "c" * 32 and len(drawn) == 3 and drawn <= {f"dry{i}" for i in range(5)}
     g = build_night(runs, _refs(tmp_path), tmp_path / "r", "3", "2026-11-06", n=20, log=lambda *_: None)
     assert json.loads(g.read_text())["run_id"] == "a" * 32
     only_real = tmp_path / "runs2"
@@ -334,7 +339,7 @@ def _stranger_row(sid, person_id=MID, score=0.91):
             "evidence": {"rule": "newpeople", "join_bar": 0.5}}
 
 
-def _stranger_night(monkeypatch, rows=(), status="ok", summary=None, raises=None, seen=None):
+def _stranger_night(monkeypatch, rows=(), status="ok", summary=None, raises=None, seen=None, unknown=None, urls=None):
     """Replace ``strangers.night`` as run.py reaches it; ``seen`` collects (facility, day, keyword arguments)."""
     import vbb_reid_server.run as runmod
 
@@ -343,13 +348,23 @@ def _stranger_night(monkeypatch, rows=(), status="ok", summary=None, raises=None
             seen.append((facility, day, kw))
         if raises is not None:
             raise raises
-        return {"status": status, "rows": list(rows), "summary": {} if summary is None else summary}
+        return {"status": status, "rows": list(rows), "summary": {} if summary is None else summary,
+                "unknown": list(unknown or []), "urls": dict(urls or {})}
     monkeypatch.setattr(runmod.strangers, "night", night)
 
 
-def _verify_root(tmp_path):
+def _unknown_call(sid, board_state="uncertain"):
+    return {"sighting_id": sid, "board_state": board_state, "best": 0.11, "gate": 0.4, "url": f"https://x.test/{sid}"}
+
+
+def _verify_root(tmp_path, registry=False):
+    """The folder of the check pages; ``registry``: with a stranger registry file in it (only its being there matters
+    to run.py, ``strangers.night`` is replaced)."""
     root = tmp_path / "verify"
     root.mkdir(exist_ok=True)
+    if registry:
+        (root / "newpeople").mkdir(exist_ok=True)
+        (root / "newpeople" / "strangers.json").write_text("{}")
     return root
 
 
@@ -421,7 +436,7 @@ def test_a_stranger_row_on_a_sighting_that_has_a_name_row_is_dropped_and_counted
 def test_a_failure_in_the_stranger_step_leaves_the_names_pushed_and_is_reported(tmp_path, monkeypatch):
     fake = _night(tmp_path)
     _stranger_night(monkeypatch, raises=RuntimeError("registry is damaged"))
-    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path, registry=True))
     assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
     run = fake.runs[out["run_id"]]
     assert run["status"] == "done" and run["counts"]["stranger_error"] == 1 and run["counts"]["pushed_promote"] == 1
@@ -440,7 +455,7 @@ def test_a_failure_writing_the_nights_stranger_file_leaves_the_names_pushed_and_
     monkeypatch.setattr(runmod, "_write_stranger_file", full_disk)
     fake = _night(tmp_path)
     _stranger_night(monkeypatch, rows=[_stranger_row("q3")], summary={"cards": {}})
-    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path, registry=True))
     assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]  # the name went out, the stranger row did not
     run = fake.runs[out["run_id"]]
     assert run["status"] == "done" and run["counts"]["stranger_error"] == 1 and "pushed_stranger" not in run["counts"]
@@ -450,7 +465,7 @@ def test_a_failure_writing_the_nights_stranger_file_leaves_the_names_pushed_and_
 def test_a_stranger_step_answer_that_is_not_what_it_should_be_leaves_the_names_pushed(tmp_path, monkeypatch):
     fake = _night(tmp_path)
     _stranger_night(monkeypatch, rows=[{"state": "stranger"}])  # a row without its sighting id
-    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path, registry=True))
     assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
     assert out["guard_failures"] == ["stranger labels failed: KeyError"]
     assert fake.runs[out["run_id"]]["counts"]["stranger_error"] == 1
@@ -518,21 +533,95 @@ def test_without_a_verify_root_the_stranger_step_is_never_called(tmp_path, monke
     assert "pushed_stranger" not in out["counts"] and not _sidecars(tmp_path)
 
 
-def test_with_no_registry_the_run_sends_counts_and_writes_what_it_did_before(tmp_path, monkeypatch):
+def test_with_no_registry_the_run_pushes_what_it_pushed_before_and_counts_the_unknown_calls(tmp_path, monkeypatch):
     base_fake = _night(tmp_path)
     base = _run(tmp_path, base_fake)
     fake = _night(tmp_path)
     seen = []
-    _stranger_night(monkeypatch, status="no_registry", seen=seen)
+    _stranger_night(monkeypatch, status="no_registry", seen=seen, unknown=[_unknown_call("q5"), _unknown_call("q6")])
     out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
     assert len(seen) == 1, "the stub was reached, so this compares a real no_registry answer with the old run"
     assert _pushed_rows(fake) == _pushed_rows(base_fake)
-    assert fake.runs[out["run_id"]]["counts"] == base_fake.runs[base["run_id"]]["counts"]
-    assert set(out) == set(base) and out["counts"] == base["counts"] and out["guard_failures"] == base["guard_failures"]
+    assert fake.runs[out["run_id"]]["counts"] == {**base_fake.runs[base["run_id"]]["counts"], "unknown": 2}
+    assert set(out) == set(base) and out["guard_failures"] == base["guard_failures"] == []  # no "strangers" entry
 
     def written(run_id):
-        return sorted(p.name.replace(run_id[:8], "RID") for p in (tmp_path / "out").iterdir() if run_id[:8] in p.name)
-    assert written(out["run_id"]) == written(base["run_id"]) and not _sidecars(tmp_path)
+        return sorted(p.name.replace(run_id[:8], "RID") for p in (tmp_path / "out").iterdir()
+                      if run_id[:8] in p.name and not p.name.startswith("newpeople_"))
+    assert written(out["run_id"]) == written(base["run_id"]) and len(_sidecars(tmp_path)) == 1
+
+
+def test_a_run_without_a_registry_writes_the_nights_file_with_its_status_and_the_unknown_calls(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, status="no_registry", unknown=[_unknown_call("q5", "known"), _unknown_call("q6")],
+                    summary={"unknown": 2, "unknown_board_named": 1})
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    side = json.loads(_sidecars(tmp_path)[0].read_text())
+    assert (side["run_id"], side["day"], side["status"], side["rows"]) == (out["run_id"], DAY, "no_registry", [])
+    assert side["unknown"] == [_unknown_call("q5", "known"), _unknown_call("q6")]
+    assert side["summary"] == {"unknown": 2, "unknown_board_named": 1}
+
+
+def test_the_check_page_draws_the_stranger_rows_and_unknown_calls_from_the_file_the_run_wrote(tmp_path, monkeypatch):
+    """The night file's writer (run.py) and its reader (verify.build_night) agree on its shape and name."""
+    from test_verify import _write_preview, _write_registry  # local: this module has its own _refs / _unknown_call
+    fake = _night(tmp_path)  # q1 is named (promote)
+    root = _verify_root(tmp_path)
+    _write_registry(root, [("a", "active", ["seed1"])])
+    _write_preview(root, [("seed1", IMAGE_PREFIX + "x/seed1.jpg", "2026-10-19")])
+    call = {"sighting_id": "q5", "board_state": "uncertain", "best": 0.11, "gate": 0.4, "url": IMAGE_PREFIX + "x/q5.jpg"}
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3", person_id="m_" + "a" * 12)], unknown=[call],
+                    urls={"q3": IMAGE_PREFIX + "x/q3.jpg", "q5": IMAGE_PREFIX + "x/q5.jpg"})
+    _run(tmp_path, fake, verify_root=root)
+    f = build_night(tmp_path / "out", _refs(tmp_path), root, "3", DAY, n=20, log=lambda *_: None)
+    data = json.loads(f.read_text())
+    kinds = {it["sighting_id"]: it["kind"] for it in data["items"]}
+    assert kinds.get("q3") == "stranger" and kinds.get("q5") == "unknown"
+    assert [s["stranger_id"] for s in data["strangers"]] == ["m_" + "a" * 12]
+
+
+def test_an_unknown_call_on_a_picture_the_run_named_is_left_out_of_the_file_and_the_count(tmp_path, monkeypatch):
+    fake = _night(tmp_path)  # q1 is named (promote)
+    _stranger_night(monkeypatch, status="no_registry", unknown=[_unknown_call("q1"), _unknown_call("q5")])
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert [c["sighting_id"] for c in json.loads(_sidecars(tmp_path)[0].read_text())["unknown"]] == ["q5"]
+    assert fake.runs[out["run_id"]]["counts"]["unknown"] == 1
+
+
+def test_a_failure_of_the_step_without_a_registry_counts_unknown_error_and_adds_no_guard_line(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, raises=RuntimeError("the pull is down"))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]  # the names are pushed all the same
+    run = fake.runs[out["run_id"]]
+    counts = run["counts"]
+    assert run["status"] == "done" and counts["unknown_error"] == 1 and counts["pushed_promote"] == 1
+    assert "stranger_error" not in counts and "unknown" not in counts
+    assert out["guard_failures"] == [] and counts["guard_failures"] == 0
+    side = json.loads(_sidecars(tmp_path)[0].read_text())
+    assert (side["status"], side["rows"], side["unknown"], side["summary"]) == ("error", [], [], {})
+
+
+def test_a_failure_of_the_step_with_a_registry_keeps_the_guard_line_and_counts_no_unknown_error(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, raises=RuntimeError("registry is damaged"))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path, registry=True))
+    counts = fake.runs[out["run_id"]]["counts"]
+    assert counts["stranger_error"] == 1 and "unknown_error" not in counts
+    assert out["guard_failures"] == ["stranger labels failed: RuntimeError"]
+
+
+def test_the_nights_file_rows_carry_their_link_and_the_rows_pushed_to_the_backend_carry_none(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)],
+                    urls={"q3": "https://x.test/q3", "q9": "https://x.test/q9"})
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    side = json.loads(_sidecars(tmp_path)[0].read_text())
+    assert [(r["sighting_id"], r["url"]) for r in side["rows"]] == [("q3", "https://x.test/q3"), ("q4", None)]
+    pushed = [r for r in _pushed_rows(fake) if r["state"] == "stranger"]
+    assert [r["sighting_id"] for r in pushed] == ["q3", "q4"]
+    assert all("url" not in r and set(r) == set(_stranger_row("q3")) for r in pushed)
+    assert out["strangers"]["status"] == "ok"
 
 
 def test_the_sidecar_file_holds_the_nights_stranger_rows_and_summary_and_is_written_atomically(tmp_path, monkeypatch):
@@ -547,15 +636,17 @@ def test_the_sidecar_file_holds_the_nights_stranger_rows_and_summary_and_is_writ
         real_replace(a, b)
     monkeypatch.setattr(runmod.os, "replace", spy)
     fake = _night(tmp_path)
-    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)], summary=summary)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)], summary=summary,
+                    unknown=[_unknown_call("q5")], urls={"q3": "https://x.test/q3"})
     out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
     name = f"newpeople_3_{DAY}_{out['run_id'][:8]}.json"
     assert [p.name for p in _sidecars(tmp_path)] == [name], "no temporary file is left"
     assert (name + ".tmp", name) in replaced
     assert json.loads((tmp_path / "out" / name).read_text()) == {
         "run_id": out["run_id"], "day": DAY, "status": "ok", "summary": summary,
-        "rows": [{"sighting_id": "q3", "person_id": MID, "score": 0.91},
-                 {"sighting_id": "q4", "person_id": MID, "score": 0.8}]}
+        "rows": [{"sighting_id": "q3", "person_id": MID, "score": 0.91, "url": "https://x.test/q3"},
+                 {"sighting_id": "q4", "person_id": MID, "score": 0.8, "url": None}],
+        "unknown": [_unknown_call("q5")]}
     assert out["strangers"] == {"status": "ok", **summary}
 
 
@@ -570,18 +661,21 @@ def test_the_report_prints_the_card_counts_from_the_file_the_run_wrote(tmp_path,
     _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)], summary=summary)
     _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
     assert strangers.report(tmp_path / "out", "3", [DAY]) == [
-        f"{DAY}: ok, 2 row(s)", f"  stranger ..{MID[-4:]}: 2 row(s)",
+        f"{DAY}: ok, 2 row(s)", f"  stranger ..{MID[-4:]}: 2 row(s)", "  nobody we know: 0 (on board-named pictures: 0)",
         "  camera 45: classes 3 -> 2, loose 1 -> 0, 1 machine card(s), 4 from uncertain"]
 
 
-@pytest.mark.parametrize("status", ["other_facility", "no_active", "other_model"])
-def test_the_sidecar_is_written_for_every_status_but_no_registry(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize("status", ["other_facility", "no_active", "other_model", "no_registry"])
+def test_the_sidecar_is_written_for_every_status(tmp_path, monkeypatch, status):
     fake = _night(tmp_path)
     _stranger_night(monkeypatch, status=status)
     out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
     side = json.loads(_sidecars(tmp_path)[0].read_text())
-    assert (side["status"], side["rows"], side["summary"]) == (status, [], {})
-    assert out["strangers"] == {"status": status} and "pushed_stranger" not in out["counts"]
+    assert (side["status"], side["rows"], side["unknown"], side["summary"]) == (status, [], [], {})
+    assert ("strangers" in out) == (status != "no_registry")  # the run's own summary says nothing of a missing registry
+    assert "pushed_stranger" not in out["counts"]
+    if status != "no_registry":
+        assert out["strangers"] == {"status": status}
 
 
 def test_the_parser_knows_the_stranger_options():

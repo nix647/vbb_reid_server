@@ -70,8 +70,9 @@ class World:
         return Workspace(ex, self.emb, FACE_ID, None, QualityPolicy())
 
     def night(self, ws, trusted=None, overlays=None, earlier=EarlierPolicy(nights=0), **kw):
+        params = kw.pop("params", PARAMS)
         return regroup_night(ws, FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(), trusted=trusted,
-                             runs_dir=self.runs, overlays=overlays or {}, earlier=earlier, params=PARAMS, **kw)
+                             runs_dir=self.runs, overlays=overlays or {}, earlier=earlier, params=params, **kw)
 
 
 def answers(**by_sid):
@@ -302,3 +303,87 @@ def test_the_earlier_names_come_from_the_nights_before_the_probe_night_only(w):
     prior = earlier_world(w)
     out = w.night(w.build(), overlays={prior: []}, earlier=EarlierPolicy(nights=3, top_up=12))
     assert [n.day for n in out["earlier"].nights] == ["2026-10-19", "2026-10-18", "2026-10-17"]
+
+
+# the visitor rule (#196) ------------------------------------------------------------------------------------------
+
+
+def _just_above(x: float) -> float:
+    return float(np.nextafter(x, 1.0))
+
+
+def test_a_face_name_on_a_board_stranger_below_the_bar_gets_no_row_and_is_counted(w):
+    w.add("vis", DAY, 0, board_state="stranger")
+    ws = w.build()
+    base = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))
+    (row,) = base["labels"]
+    score = row.face_sim
+    assert row.via == "face" and 0.0 < score < 1.0 and base["summary"]["withheld_board_stranger"] == 0
+    held = w.night(ws, params=replace(PARAMS, stranger_face_bar=_just_above(score)))
+    assert held["labels"] == [] and held["summary"]["withheld_board_stranger"] == 1 and held["summary"]["rows"] == 0
+
+
+def test_a_face_name_on_a_board_stranger_at_the_bar_gets_a_row(w):
+    w.add("vis", DAY, 0, board_state="stranger")
+    ws = w.build()
+    score = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))["labels"][0].face_sim
+    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=score))
+    assert [l.sighting_id for l in out["labels"]] == ["vis"] and out["summary"]["withheld_board_stranger"] == 0
+
+
+def test_a_face_name_without_a_score_on_a_board_stranger_gets_no_row_even_at_a_zero_bar(w, monkeypatch):
+    import vbb_reid_server.regroup_night as rn
+    w.add("vis", DAY, 0, board_state="stranger")
+    ws = w.build()
+    real = rn.regroup
+
+    def no_score(items, params):  # the sorter's own name for the probe, with its score missing
+        res = real(items, params)
+        res.names["vis"] = replace(res.names["vis"], score=None)
+        return res
+    monkeypatch.setattr(rn, "regroup", no_score)
+    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))
+    assert out["labels"] == [] and out["summary"]["withheld_board_stranger"] == 1
+
+
+def test_the_default_stranger_face_bar_is_036():
+    assert Params().stranger_face_bar == 0.36
+
+
+def test_a_face_name_below_the_bar_is_held_on_a_board_stranger_and_kept_on_a_board_uncertain_picture(w):
+    w.add("stranger", DAY, 0, board_state="stranger")
+    w.add("uncertain", DAY, 0, board_state="uncertain")
+    ws = w.build()
+    high = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.99999))  # above every score of this world
+    assert {l.sighting_id for l in high["labels"]} == {"uncertain"}  # the board-uncertain picture is untouched
+    assert high["summary"]["withheld_board_stranger"] == 1
+
+
+def test_a_face_name_on_a_board_uncertain_or_known_picture_keeps_its_row_whatever_the_bar(w):
+    w.add("uncertain", DAY, 0, board_state="uncertain")
+    w.add("known", DAY, 0, board_state="known", board_pid="pB")
+    out = w.night(w.build(), params=replace(PARAMS, stranger_face_bar=0.99999))
+    assert {l.sighting_id for l in out["labels"]} == {"uncertain", "known"}
+    assert out["summary"]["withheld_board_stranger"] == 0
+
+
+def test_a_body_name_on_a_board_stranger_keeps_its_row_whatever_the_bar(w, monkeypatch):
+    for i in range(5):  # five probes of each person, named by the face: they are the clothes examples
+        w.add(f"a{i}", DAY, 0, board_state="known", board_pid="pA")
+        w.add(f"b{i}", DAY, 1, board_state="known", board_pid="pB")
+    w.add("clothes", DAY, 0, face=False, board_state="stranger")  # no face: only the clothes can name it
+    ws = w.build()
+    bodies = {f"a{i}": near(basis(0), 0.05, w.rng) for i in range(5)}
+    bodies.update({f"b{i}": near(basis(1), 0.05, w.rng) for i in range(5)})
+    bodies["clothes"] = near(basis(0), 0.05, w.rng)
+    real = ws.probe_inputs
+    monkeypatch.setattr(ws, "probe_inputs", lambda fac, day: (lambda r: (r[0], bodies, r[2]))(real(fac, day)))
+    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.99999))
+    row = {l.sighting_id: l for l in out["labels"]}["clothes"]
+    assert (row.via, row.person_key) == ("body", "pA") and out["summary"]["withheld_board_stranger"] == 0
+
+
+@pytest.mark.parametrize("bar", [1.0, -0.1])
+def test_a_stranger_face_bar_outside_zero_to_one_is_refused(bar):
+    with pytest.raises(ValueError, match="stranger_face_bar"):
+        Params(stranger_face_bar=bar)

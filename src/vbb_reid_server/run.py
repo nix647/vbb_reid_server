@@ -27,7 +27,10 @@ Rules this module owns:
 - Confirmed strangers (#175): when ``verify_root`` holds a stranger registry, ``strangers.night`` adds rows that give
   pictures the names left alone a confirmed new person's fixed id (state ``stranger``). ``strangers_only`` sends only
   those rows (the names are still decided and written locally); a failure there never fails the run or costs the names.
-  Each night with a registry leaves ``newpeople_<facility>_<day>_<run>.json`` beside the labels file for the report.
+  The same step makes the night's "nobody we know" calls (``unknown``), registry or not. Each night with a
+  ``verify_root`` leaves ``newpeople_<facility>_<day>_<run>.json`` beside the labels file (rows with their links and
+  the calls) for the report and the check page. Without a registry a failure there only counts ``unknown_error``: those
+  calls are for measuring and never make the night's names suspect.
 - Embedding: only what the cache lacks, face only for references (their body vectors are never read),
   never days after the probe day.
 - Crops downloaded for the run are deleted when it ends, and leftovers older than a day (from a run
@@ -238,11 +241,16 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
         keep = [l for l in decided["labels"] if not by_sid[l.sighting_id].has_overlay]
         name_rows = [label_row(l) for l in keep]
         sres, stranger_failure, status, stranger_rows, dropped = {}, None, None, [], 0
+        found_unknown, unknown_failure = None, False  # the night's "nobody we know" calls (None: the step did not run)
         if verify_root is not None:
             # Everything about the strangers happens inside this try (the step, reading its answer, the night's file):
             # whatever goes wrong there, the names go on alone. KeyboardInterrupt / SystemExit are not caught.
             stranger_file = Path(out_dir) / f"newpeople_{fac}_{day}_{run_id[:8]}.json"
             named = {l.sighting_id for l in decided["labels"]}  # one sighting, one row per run
+            try:  # with confirmed strangers a failure marks the night's names suspect; without, only the calls are lost
+                guarded = (Path(verify_root) / strangers.DIR_NAME / strangers.REGISTRY_FILE).exists()
+            except OSError:
+                guarded = True
             try:
                 sres = strangers.night(client, facility_id, day, verify_root=verify_root, runs_dir=out_dir,
                                        emb_root=emb_root, nights=stranger_nights, test_runs=earlier.test_runs,
@@ -251,19 +259,25 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
                 got = sres.get("rows") or []
                 stranger_rows = [_clean(r) for r in got if r["sighting_id"] not in named]
                 dropped = len(got) - len(stranger_rows)
-                if status is not None and status != "no_registry":
+                calls = [_clean(c) for c in sres.get("unknown") or [] if c["sighting_id"] not in named]
+                urls = sres.get("urls") or {}
+                if status is not None:
                     _write_stranger_file(stranger_file, {
                         "run_id": run_id, "day": day, "status": status,
                         "rows": [{"sighting_id": r["sighting_id"], "person_id": r["person_id"],
-                                  "score": r["confidence"]} for r in stranger_rows],
-                        "summary": sres.get("summary") or {}})
+                                  "score": r["confidence"], "url": urls.get(r["sighting_id"])} for r in stranger_rows],
+                        "unknown": calls, "summary": sres.get("summary") or {}})
+                found_unknown = calls
             except Exception as e:
-                stranger_failure = e.__class__.__name__
                 log(f"[run] {fac} {day}: stranger labels failed: {client.redact(f'{e.__class__.__name__}: {e}')}")
-                sres, status, stranger_rows, dropped = {}, "error", [], 0
+                if guarded:
+                    stranger_failure = e.__class__.__name__
+                else:
+                    unknown_failure = True
+                sres, status, stranger_rows, dropped, found_unknown = {}, "error", [], 0, None
                 try:
                     _write_stranger_file(stranger_file, {"run_id": run_id, "day": day, "status": "error", "rows": [],
-                                                         "summary": {}})
+                                                         "unknown": [], "summary": {}})
                 except OSError:
                     pass  # the night's file is only for the report; the failure is already counted
         sent_names = [] if strangers_only else name_rows
@@ -280,6 +294,10 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
             counts["withheld"] = len(name_rows)
         if stranger_failure:
             counts["stranger_error"] = 1
+        if unknown_failure:
+            counts["unknown_error"] = 1
+        if found_unknown is not None:
+            counts["unknown"] = len(found_unknown)
         rejected: Counter = Counter()
         accepted = 0
         if not dry_run:

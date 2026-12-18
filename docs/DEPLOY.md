@@ -135,7 +135,9 @@ php artisan nursery:machine-run on --facility=3
 
 ## Checking each night's names (0.2.3)
 
-After each successful nightly run, `nightly_run.sh` draws 20 of that night's new names (pushed `known` promotions) into `/vmdata/vbb_eval/vbb_run/verify/<facility>_<day>/frozen.json`, read-only. It does this only when `verify/refs.json` exists, and only once per night. A failed draw adds a `verify-build failed` line to `FAILED` without failing the run.
+After each successful nightly run, `nightly_run.sh` draws 20 of that night's machine decisions into `/vmdata/vbb_eval/vbb_run/verify/<facility>_<day>/frozen.json`, read-only. It does this only when `verify/refs.json` exists, and only once per night. A failed draw adds a `verify-build failed` line to `FAILED` without failing the run.
+
+Owner 2026-12-18 (#205): the sample covers every kind of machine decision with a fixed share each (3 corrections of the board's name, 3 agreed names, 3 "nobody we know" calls and 3 confirmed strangers, the last two from the night's `newpeople_<facility>_<day>_<run>.json`; the rest new names). The reviewer still sees only the pictures, and each active confirmed stranger (`newpeople/strangers.json`) appears as an extra choice with its own pictures; "someone else" is the right answer to a "nobody we know" picture.
 
 To review, run this on your own computer and leave it running. It starts the page on gpu-ubun for as long as the ssh session lasts:
 

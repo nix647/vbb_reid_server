@@ -5,7 +5,8 @@ The nightly labeler names a picture only when it clearly fits one listed person'
 unnamed. Here the clearest unnamed faces that are clearly NOT a listed person are grouped by average linkage (a group
 needs the pictures to look alike on average, so it cannot chain), then the pictures that were not clear enough to start
 a group may join one afterwards. Nothing here names anybody. ``assign`` (N12) grows a window's faces into people a
-reviewer already confirmed, given by their face vectors. Pure numpy: no I/O, no randomness, no import
+reviewer already confirmed, given by their face vectors. ``unknown`` (N15) lists the faces the groups start from as
+"nobody we know" calls, group or no group. Pure numpy: no I/O, no randomness, no import
 from the rest of the package, and the same faces in any order give the same answer.
 """
 
@@ -546,3 +547,21 @@ def assign(faces: Iterable[Face], strangers: Iterable[Stranger], params: Params 
                 looks[r.face.sid] = (keys[where[i]], float(score[i]))
     clashes = {k: _clashes(m, rows, p.same_moment_ms) for k, m in mine.items()}
     return Assigned(joins, looks, clashes, tuple(nights), join_bar)
+
+
+def unknown(faces: Iterable[Face], params: Params = Params(),
+            skip: Iterable[str] = ()) -> dict[str, tuple[float, float]]:
+    """N15: the "nobody we know" calls. The faces are prepared (N0) and the nights judged (N1-N4) exactly as discover
+    and assign do. Every face of a used night that is among its night's clearest share (N1), is not named, has no human
+    overlay and scores below its night's gate against every listed person is a call (these are exactly the night's
+    candidates), unless its sid is in ``skip``. -> {sid: (best listed score, the night's gate)}; a night that is not
+    used gives none."""
+    rows = _prepare(faces)
+    U = np.stack([r.unit for r in rows]) if rows else np.empty((0, 0))
+    _, used, cands = _judge_days(rows, U, params)
+    left = set(skip)
+    seen: dict[int, tuple[float, float]] = {}
+    for u in used.values():
+        for pos, i in enumerate(u.ix):
+            seen[int(i)] = (float(u.best[pos]), float(u.gate))
+    return {rows[i].face.sid: seen[i] for i in cands if rows[i].face.sid not in left}

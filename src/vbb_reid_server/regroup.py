@@ -39,6 +39,8 @@ class Params:
     dup_share: float = 0.25  # two names look alike when each one's pictures look this much like the other's
     body_topk: int = 3
     hard_share: float = 0.25  # share of the least clear faces judged by floors of their own (F5); 0 = one class
+    # a face name on a picture the board called a stranger needs at least this score (owner 2026-12-18, #196)
+    stranger_face_bar: float = 0.36
 
     def __post_init__(self):
         if not 0 < self.fmr < 1:
@@ -47,6 +49,8 @@ class Params:
             raise ValueError(f"dup_share must be inside (0, 1], got {self.dup_share}")
         if not 0 <= self.hard_share < 1:
             raise ValueError(f"hard_share must be inside [0, 1), got {self.hard_share}")
+        if not 0 <= self.stranger_face_bar < 1:
+            raise ValueError(f"stranger_face_bar must be inside [0, 1), got {self.stranger_face_bar}")
         if self.min_core < 2:  # a group of one cannot be scored without itself
             raise ValueError(f"min_core must be at least 2, got {self.min_core}")
         for name in ("min_anchors", "min_impostors", "rounds", "body_topk"):

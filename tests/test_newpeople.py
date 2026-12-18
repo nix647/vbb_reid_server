@@ -23,7 +23,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from vbb_reid_server.newpeople import Face, Params, Stranger, _average_linkage, assign, discover
+from vbb_reid_server.newpeople import Face, Params, Stranger, _average_linkage, assign, discover, unknown
 
 DIM = 4000
 COMMON = 0  # listed people share this dimension
@@ -1292,3 +1292,109 @@ def test_a_face_built_without_human_person_has_none_and_discover_gives_the_same_
     assert res.groups and res.groups[0].grown
     tagged = [replace(f, human_person="pQ" if k % 2 else None) for k, f in enumerate(faces)]
     assert discover(tagged) == res
+
+
+# 8. "nobody we know" calls (N15) ---------------------------------------------------------------------------------------
+
+
+def test_a_clear_far_face_of_a_used_night_is_a_call_with_its_best_listed_score_and_its_nights_gate():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    faces = fx.all()
+    got = unknown(faces)
+    gate = discover(faces).nights[0].gate
+    assert set(got) == set(far)
+    assert all(best == pytest.approx(0.0, abs=1e-9) and g == gate for best, g in got.values())
+    assert all(type(best) is float and type(g) is float for best, g in got.values())
+
+
+def test_the_calls_are_exactly_the_candidates_discover_groups_from():
+    fx = Faces()
+    add_listed(fx, "d1")
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(8)])
+    fx.add("d1", "u1-", [fx.outside_vec(1) for _ in range(3)])  # too few to be a group, still nobody we know
+    faces = fx.all()
+    assert len(unknown(faces)) == discover(faces).nights[0].candidates == 11
+
+
+def test_a_named_face_is_not_a_call():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    named = fx.add("d1", "named-", [fx.outside_vec(0) for _ in range(2)], named=True)
+    got = unknown(fx.all())
+    assert set(got) == set(far) and not set(got) & set(named)
+
+
+def test_a_face_with_a_human_overlay_is_not_a_call():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    human = fx.add("d1", "human-", [fx.outside_vec(0) for _ in range(2)], human=True)
+    got = unknown(fx.all())
+    assert set(got) == set(far) and not set(got) & set(human)
+
+
+def test_a_face_outside_the_nights_clearest_share_is_not_a_call():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(4)])
+    low = fx.add("d1", "low-", [fx.outside_vec(0) for _ in range(2)], quality="low")
+    no_quality = fx.add("d1", "noq-", [fx.outside_vec(0)], quality=None)
+    got = unknown(fx.all())
+    assert set(got) == set(far) and not set(got) & (set(low) | set(no_quality))
+
+
+def test_a_clear_face_scoring_above_the_gate_against_a_listed_person_is_not_a_call():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    like = fx.add("d1", "like-", [fx.listed_vec(0) for _ in range(2)])  # an unnamed picture of a listed person
+    faces = fx.all()
+    got = unknown(faces)
+    assert set(got) == set(far) and not set(got) & set(like)
+
+
+def test_a_night_that_is_not_used_gives_no_calls():
+    fx = Faces()
+    add_listed(fx, "d1", persons=("pA",))  # one listed person: no_listed
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    add_listed(fx, "d2", persons=("pA", "pB"), n=4)  # nobody reaches min_listed: no_listed
+    fx.add("d2", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    faces = fx.all()
+    assert {n.status for n in discover(faces).nights} == {"no_listed"}
+    assert unknown(faces) == {}
+
+
+def test_every_used_night_is_judged_by_its_own_gate_and_an_unused_one_adds_nothing():
+    fx = Faces()
+    add_listed(fx, "d1")
+    add_listed(fx, "d2", c2=0.5, t2=0.1)
+    add_listed(fx, "d3", persons=("pA",))
+    s1 = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    s2 = fx.add("d2", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    fx.add("d3", "u0-", [fx.outside_vec(0) for _ in range(3)])
+    faces = fx.all()
+    d1, d2, d3 = discover(faces).nights
+    got = unknown(faces)
+    assert d3.status == "no_listed" and set(got) == set(s1) | set(s2)
+    assert {got[s][1] for s in s1} == {d1.gate} and {got[s][1] for s in s2} == {d2.gate} and d1.gate != d2.gate
+
+
+def test_a_sid_in_skip_is_not_a_call_and_skip_may_hold_sids_that_are_not_faces():
+    fx = Faces()
+    add_listed(fx, "d1")
+    far = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(4)])
+    got = unknown(fx.all(), skip=[far[0], "nobody-by-that-sid"])
+    assert set(got) == set(far[1:])
+    assert set(unknown(fx.all(), skip=iter(far))) == set()
+
+
+def test_no_faces_give_no_calls_and_the_order_of_the_faces_does_not_matter():
+    assert unknown([]) == {}
+    fx = Faces()
+    add_listed(fx, "d1")
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(5)])
+    faces = fx.all()
+    assert unknown(list(reversed(faces))) == unknown(faces)

@@ -152,12 +152,13 @@ def _row(s, name, ex, roster) -> MachineLabel:
          "others": list(name.others)})
 
 
-def _summary(result, report, n_rows: int) -> dict:
+def _summary(result, report, n_rows: int, withheld_board_stranger: int = 0) -> dict:
     names = result.names.values()
     return {
         "reasons": dict(sorted(Counter(n.reason for n in names).items())),
         "via": dict(sorted(Counter(str(n.via) for n in names).items())),
         "rows": n_rows,
+        "withheld_board_stranger": withheld_board_stranger,
         "face_groups": {k: {"members": g.n_members, "anchors": g.n_anchor, "floor": g.floor,
                             "floor_hard": g.floor_hard, "active": g.active, "anchor_seeded": g.anchor_seeded}
                         for k, g in sorted(result.face_groups.items())},
@@ -197,10 +198,15 @@ def regroup_night(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: in
     result = regroup([*items, *extra], params)
     probes = ex.by_facility_day(facility, day)
     labels = []
+    withheld = 0
     for s in probes:
         name = result.names.get(s.sighting_id)
         if name is None or name.person is None or name.via not in ("face", "body") or s.sighting_id in nobody:
             continue  # an unnamed probe, an anchor (a human's own answer), or a picture a human said is nobody
+        bar = params.stranger_face_bar
+        if s.board_state == "stranger" and name.via == "face" and (name.score is None or name.score < bar):
+            withheld += 1  # the visitor rule (#196): a face name on a board-stranger needs a clearer match
+            continue
         labels.append(_row(s, name, ex, roster))
     return {"labels": labels, "sightings": probes, "result": result, "earlier": report,
-            "summary": _summary(result, report, len(labels))}
+            "summary": _summary(result, report, len(labels), withheld)}

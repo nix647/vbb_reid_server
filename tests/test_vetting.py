@@ -269,3 +269,22 @@ def test_correction_list_answers_are_learned_like_check_page_answers(tmp_path):
     t = load_trusted(root)
     assert t == {"ok": "pA", "fix": "pB", "nobody": None}
     assert t.info["ok"] == ("3", "2026-10-19", 7000)  # the face is in that day's cache; the run learns it only after
+
+
+def test_a_nobody_we_know_item_and_a_confirmed_stranger_item_name_no_registered_person(tmp_path):
+    """Owner 2026-12-18 (#205): on a finished night, "someone else" for a "nobody we know" picture and a confirmed
+    stranger's key both mean "not a registered person" (None); a person's key on a "nobody we know" picture names them."""
+    root = tmp_path / "verify"
+    (root / "3_2026-10-20").mkdir(parents=True)
+    people = [{"key": "pA", "person_id": "pA", "photos": []}, {"key": "pB", "person_id": "pB", "photos": []}]
+    unknown = lambda sid: {"sighting_id": sid, "kind": "unknown", "person_id": None}  # noqa: E731
+    stranger = lambda sid: {"sighting_id": sid, "kind": "stranger", "person_id": "m_" + "a" * 12,  # noqa: E731
+                            "stranger_key": "stranger-1"}
+    items = [unknown("u1"), stranger("t1"), unknown("u2"), stranger("t2"), unknown("u3")]
+    (root / "3_2026-10-20" / "frozen.json").write_text(json.dumps({
+        "people": people, "strangers": [{"key": "stranger-1", "stranger_id": "m_" + "a" * 12, "photos": []}],
+        "items": items}))
+    (root / "3_2026-10-20" / "marks.json").write_text(json.dumps({
+        "answers": {"0": "other", "1": "stranger-1", "2": "pA", "3": "pB", "4": "cant_tell"}, "submitted": True}))
+    t = load_trusted(root)
+    assert t == {"u1": None, "t1": None, "u2": "pA", "t2": "pB"}  # u3: can't tell, left out

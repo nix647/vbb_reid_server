@@ -5,7 +5,8 @@ A reviewer judges the groups of the new-people preview (``newpeople_page.py``). 
 turns the answers into a registry of fixed people, each with an id and the face vectors the reviewer saw. ``night`` (the
 nightly run) lets the day's unnamed pictures join those people (``newpeople.assign``, rule N12), retires a person once
 humans name their pictures as somebody on the list (N14), and returns the backend rows that label the joined pictures as
-"stranger S". ``report`` reads the run's records back as counts.
+"stranger S". It also returns the night's "nobody we know" calls (N15), with or without a registry. ``report`` reads the
+run's records back as counts.
 
 The registry is ``<verify root>/newpeople/strangers.json``. It is never written over when it cannot be read, and a change
 is always read, applied and written inside one lock on ``strangers.lock``. Logs and reports hold counts and the last 4
@@ -31,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from . import verify
-from .newpeople import Params, Stranger, assign
+from .newpeople import Params, Stranger, assign, unknown
 from .newpeople_page import DIR_NAME, MARKS_FILE, PREVIEW_FILE, _night_inputs, window_faces
 
 REGISTRY_FILE = "strangers.json"
@@ -477,31 +478,70 @@ def _retire(verify_root, facility: str, retired: dict, now) -> None:
             _save(folder, reg)
 
 
+def _calls(win: dict, day: str, params: Params, skip=()) -> list[dict]:
+    """The night's "nobody we know" calls (``newpeople.unknown``) on the probe day's faces: only pictures the pull
+    knows, that carry no human overlay and that the night's labels file has no row for. Sorted by sighting id."""
+    got = unknown([f for f in win["faces"] if f.day == day], params, skip)
+    out = []
+    for sid in sorted(got):
+        meta = win["info"].get(sid)
+        if meta is None or meta["human"] or meta["labelled"]:
+            continue
+        best, gate = got[sid]
+        url = win["urls"].get(sid)
+        out.append({"sighting_id": sid, "board_state": meta["board_state"], "best": round(float(best), 5),
+                    "gate": round(float(gate), 5), "url": url if isinstance(url, str) else None})
+    return out
+
+
+def _unknown_counts(calls: list[dict]) -> dict:
+    return {"unknown": len(calls), "unknown_board_named": sum(1 for c in calls if c["board_state"] == "known")}
+
+
+def _links(win: dict, rows: list[dict], calls: list[dict]) -> dict:
+    """{sid: link} of the pictures of ``rows`` and ``calls`` that have one (the pushed rows carry no link)."""
+    out = {}
+    for sid in [r["sighting_id"] for r in rows] + [c["sighting_id"] for c in calls]:
+        url = win["urls"].get(sid)
+        if isinstance(url, str):
+            out[sid] = url
+    return out
+
+
 def night(client, facility, day, *, verify_root, runs_dir, emb_root, nights: int = 7, test_runs: bool = False,
           pulled: dict | None = None, write: bool = True, params: Params = Params(), now=time.time, log=print) -> dict:
-    """The nightly step. -> ``{"status", "rows", "summary"}``: ``no_registry`` (returned before any network call or other
-    file read), ``other_facility``, ``no_active``, ``night_unreadable`` (tonight's run record, labels, faces or pull
-    could not be read; ``summary["why"]`` says which), ``other_model`` (``rows`` empty), or ``ok``. Rows label the day's
-    pictures that joined an active stranger (N12) as that stranger; a picture the board named as a registered person,
-    that has any row in the night's labels file, or that carries a human overlay gets none. A stranger whose look-alikes
-    (pictures with a human overlay) are mostly named as one listed person by humans is retired first (N14: at least
+    """The nightly step. -> ``{"status", "rows", "summary", "unknown", "urls"}``: ``no_registry``, ``other_facility``,
+    ``no_active``, ``night_unreadable`` (tonight's run record, labels, faces or pull could not be read;
+    ``summary["why"]`` says which), ``other_model`` (``rows`` empty), or ``ok``. Rows label the day's pictures that
+    joined an active stranger (N12) as that stranger; a picture the board named as a registered person, that has any
+    row in the night's labels file, or that carries a human overlay gets none. A stranger whose look-alikes (pictures
+    with a human overlay) are mostly named as one listed person by humans is retired first (N14: at least
     ``RETIRE_MIN`` of the same person and more than half of them) and gives no rows tonight; with ``write`` the
-    registry is saved, without it nothing is written. A damaged registry raises ``ValueError``."""
+    registry is saved, without it nothing is written. A damaged registry raises ``ValueError``.
+
+    ``unknown`` holds the night's "nobody we know" calls (N15, the probe day's faces only, minus every picture that
+    joined any stranger) for every status that read the window; ``[]`` when not computed. Without an active stranger
+    of this facility only the probe night is read (``nights=1``). ``urls`` maps the pictures of ``rows`` and
+    ``unknown`` to their links, so the rows themselves stay as the backend takes them."""
     facility = str(facility)
     reg = load(verify_root)
+    live: list[dict] = []
     if reg is None:
-        return {"status": "no_registry", "rows": [], "summary": {}}
-    if reg["facility_id"] != facility:
-        return {"status": "other_facility", "rows": [], "summary": {}}
-    live = sorted((s for s in reg["strangers"] if s["status"] == "active"), key=lambda s: s["id"])
-    if not live:
-        return {"status": "no_active", "rows": [], "summary": {}}
-    win = window_faces(client, facility, day, nights=nights, runs_dir=runs_dir, emb_root=emb_root,
+        status = "no_registry"
+    elif reg["facility_id"] != facility:
+        status = "other_facility"
+    else:
+        live = sorted((s for s in reg["strangers"] if s["status"] == "active"), key=lambda s: s["id"])
+        status = "ok" if live else "no_active"
+    win = window_faces(client, facility, day, nights=nights if live else 1, runs_dir=runs_dir, emb_root=emb_root,
                        test_runs=test_runs, pulled=pulled, log=log)
     if day in win["failed"]:  # tonight's own files or pull could not be read: say so, not "another model"
-        return {"status": "night_unreadable", "rows": [], "summary": {"why": str(win["failed"][day])}}
-    if win["models"].get(day) != reg["face_model_id"]:
-        return {"status": "other_model", "rows": [], "summary": {}}
+        return {"status": "night_unreadable", "rows": [], "summary": {"why": str(win["failed"][day])},
+                "unknown": [], "urls": {}}
+    if not live or win["models"].get(day) != reg["face_model_id"]:
+        calls = _calls(win, day, params)
+        return {"status": status if not live else "other_model", "rows": [], "summary": _unknown_counts(calls),
+                "unknown": calls, "urls": _links(win, [], calls)}
     # a night whose run used another face model is left out: its vectors are not comparable with the seeds'
     faces = [f for f in win["faces"] if win["models"].get(f.day) == reg["face_model_id"]]
     got = assign(faces, [Stranger(s["id"], tuple(_vectors(reg, s))) for s in live], params)
@@ -564,8 +604,11 @@ def night(client, facility, day, *, verify_root, runs_dir, emb_root, nights: int
                "strangers": [{"id_tail": _tail(s["id"]), "rows": tonight[s["id"]], "window": window_joins[s["id"]],
                               "clashes": int(got.clashes.get(s["id"], 0))} for s in live],
                "retired": [_tail(k) for k in sorted(retired)], "cards": cards}
-    log(f"[strangers] {day}: {len(rows)} row(s) for {len(active)} active stranger(s), {len(retired)} retired tonight")
-    return {"status": "ok", "rows": rows, "summary": summary}
+    calls = _calls(win, day, params, skip=got.joins)  # a picture that joined any stranger, retired or not, is known
+    summary.update(_unknown_counts(calls))
+    log(f"[strangers] {day}: {len(rows)} row(s) for {len(active)} active stranger(s), {len(retired)} retired tonight, "
+        f"{len(calls)} nobody-we-know call(s)")
+    return {"status": "ok", "rows": rows, "summary": summary, "unknown": calls, "urls": _links(win, rows, calls)}
 
 
 # ------------------------------------------------------------------------------------------------- the report --
@@ -577,7 +620,8 @@ def report(runs_dir, facility, days: list[str]) -> list[str]:
     """Printable lines (counts and id tails only) about the nightly step of each of ``days``, from the newest
     ``newpeople_<facility>_<day>_*.json`` the run wrote: its status, rows per stranger, and per camera how many stranger
     classes there were before and after, how many cards the machine's rows make and how many of its rows were on
-    pictures the board was unsure about. A day without a file gets one line saying so."""
+    pictures the board was unsure about; with ``unknown`` in the file, how many "nobody we know" calls there were and
+    how many of them on pictures the board named. A day without a file gets one line saying so."""
     try:
         listing = list(Path(runs_dir).iterdir())
     except OSError:
@@ -603,6 +647,10 @@ def report(runs_dir, facility, days: list[str]) -> list[str]:
         lines.append(f"{day}: {str(rec.get('status'))[:40]}, {len(rows)} row(s)")
         per = Counter(str(r.get("person_id") or "")[-4:] for r in rows)
         lines += [f"  stranger ..{tail}: {n} row(s)" for tail, n in sorted(per.items())]
+        if isinstance(rec.get("unknown"), list):
+            calls = [c for c in rec["unknown"] if isinstance(c, dict)]
+            lines.append(f"  nobody we know: {len(calls)} (on board-named pictures: "
+                         f"{sum(1 for c in calls if c.get('board_state') == 'known')})")
         summary = rec.get("summary") if isinstance(rec.get("summary"), dict) else {}  # night()'s summary, as it is
         cards = summary.get("cards") if isinstance(summary.get("cards"), dict) else {}
         for did in sorted(cards, key=str):

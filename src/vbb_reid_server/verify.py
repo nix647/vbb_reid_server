@@ -1,4 +1,4 @@
-"""Nightly verification page (owner 2026-11-06): a blind sample of each night's new names, judged one
+"""Nightly verification page (owner 2026-11-06): a blind sample of each night's machine decisions, judged one
 picture at a time against reference pictures of each person, with a running tally.
 
 Three steps, each its own command:
@@ -8,8 +8,8 @@ Three steps, each its own command:
   most human labels were whole board groups named in one click, and at least one shows the wrong person.
   A picture must show one face (``n_faces == 1`` on the uploaded picture), must agree with its human
   label when it has one, and must not be on the exclude list.
-- ``verify-build`` (nightly, after the run): draws ``n`` of the night's new names (pushed ``known``
-  promotions, uniform, seeded by the run id) into ``<root>/<facility>_<day>/frozen.json``, read-only.
+- ``verify-build`` (nightly, after the run): draws ``n`` of the night's decisions (:data:`KIND_QUOTA` of each
+  kind, the rest new names; seeded by the run id) into ``<root>/<facility>_<day>/frozen.json``, read-only.
   It never draws twice: if the night exists, it does nothing.
 - ``verify-serve``: a loopback-only page reached by an ssh tunnel, for as long as the ssh session
   lasts; or, with ``--bind <the box's office address>`` (owner 2026-11-23), a page anyone on the office network opens
@@ -40,6 +40,13 @@ backend merged into another -> the person it ended up as, from the roster it jus
 it scores, so a night drawn before a merge counts the two ids as one person (:func:`fold_person`). A save carries only
 the answers it changed, and they are merged into the saved ones per picture under a lock (:meth:`Store.save_marks`): two
 reviewers on one night add up, and a night marked done stays done. Each reference picture shows the date it was taken.
+
+Owner 2026-12-18 (#205): the sample asks about every kind of machine decision, not only new names. ``fill`` (a name on
+a picture the board left unnamed), ``correction`` (a name against the board's), ``agree`` (the board's name, kept),
+``stranger`` (a confirmed unregistered person, ``strangers.py``) and ``unknown`` ("nobody we know", ``newpeople.py``);
+the last two come from the night's ``newpeople_*.json``. The reviewer still sees only the picture: confirmed strangers
+are extra choices with their own pictures, and "someone else" is the right answer to an ``unknown`` item. The list
+page scores each kind apart (:func:`score_night`'s ``per_kind``).
 """
 
 from __future__ import annotations
@@ -71,6 +78,9 @@ _REMOVE_LOCK = threading.Lock()  # the page server is threaded: two removals mus
 _NAMES_LOCK = threading.Lock()  # likewise two names typed at once
 _MARKS_LOCK = threading.Lock()  # and two pages saving a night's answers: read, merge and write as one step
 NAME_MAX = 40
+KIND_QUOTA = {"correction": 3, "agree": 3, "unknown": 3, "stranger": 3}  # drawn of each kind; new names fill the rest of n
+NAMED_KINDS = ("fill", "correction", "agree", "name")  # kinds whose right answer is a person ("name": before kinds existed)
+STRANGER_PHOTOS = 8  # reference pictures a confirmed stranger shows on the page
 
 
 # ------------------------------------------------------------------------ references --
@@ -340,10 +350,77 @@ def _night_run(runs_dir: Path, facility: str, day: str, run_id: str | None, test
     return rj.with_name(rj.name.replace("run_", "labels_", 1).replace(".json", ".csv")), meta
 
 
+def _night_file(runs_dir: Path, facility: str, day: str, run_id: str, log) -> dict:
+    """The night's ``newpeople_<facility>_<day>_<run>.json`` (the run's stranger rows and "nobody we know" calls); {}
+    with one log line saying why when it is missing, unreadable, not an object or marks a failed step (status
+    ``error``). A file written before the calls existed simply has no ``unknown``."""
+    f = Path(runs_dir) / f"newpeople_{facility}_{day}_{run_id[:8]}.json"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log("[verify] the night has no newpeople file: no stranger or nobody-we-know items")
+        return {}
+    except (OSError, ValueError, RecursionError):
+        log("[verify] the night's newpeople file cannot be read: no stranger or nobody-we-know items")
+        return {}
+    if not isinstance(data, dict):
+        log("[verify] the night's newpeople file is not an object: no stranger or nobody-we-know items")
+        return {}
+    if data.get("status") == "error":
+        log("[verify] the night's newpeople file has status error: no stranger or nobody-we-know items")
+        return {}
+    return data
+
+
+def _preview_pictures(out_root: Path) -> dict[str, dict]:
+    """sid -> ``{"sighting_id", "url", "day"}`` of every picture in ``newpeople/preview.json`` and each
+    ``newpeople/preview_*.json`` (the current preview first, so its link wins); a file that cannot be read is
+    skipped."""
+    folder = Path(out_root) / "newpeople"
+    out: dict[str, dict] = {}
+    for f in [folder / "preview.json", *sorted(folder.glob("preview_*.json"))]:
+        try:
+            groups = json.loads(f.read_text(encoding="utf-8")).get("groups")
+        except (OSError, ValueError, RecursionError, AttributeError):
+            continue
+        for g in (groups if isinstance(groups, list) else []):
+            for pic in (g.get("pictures") if isinstance(g, dict) and isinstance(g.get("pictures"), list) else []):
+                sid, url = (pic.get("sighting_id"), pic.get("url")) if isinstance(pic, dict) else (None, None)
+                if isinstance(sid, str) and isinstance(url, str) and url.startswith(IMAGE_PREFIX) and sid not in out:
+                    out[sid] = {"sighting_id": sid, "url": url, "day": str(pic.get("day") or "")}
+    return out
+
+
+def _offered_strangers(out_root: Path, facility: str, log) -> list[dict]:
+    """The active confirmed strangers of ``facility`` the page offers as choices: ``{"key": "stranger-N", "stranger_id",
+    "photos": [{"sighting_id", "url", "day"}]}``, by stranger id. Pictures are the stranger's seeds (registry order)
+    found in the new-people previews, at most ``STRANGER_PHOTOS`` on the picture site; one without a picture is not
+    offered. No registry, another facility's, or a damaged one (one log line) offers nobody."""
+    from .strangers import load  # lazy: strangers -> newpeople_page -> verify
+    try:
+        reg = load(out_root)
+    except ValueError:
+        log("[verify] the stranger registry cannot be read: no confirmed strangers on this night")
+        return []
+    if reg is None or reg["facility_id"] != facility:
+        return []
+    pictures = _preview_pictures(out_root)
+    out = []
+    for st in sorted((x for x in reg["strangers"] if x["status"] == "active"), key=lambda x: x["id"]):
+        seeds = dict.fromkeys(x["sighting_id"] for src in st["sources"] for x in src["seeds"])
+        photos = [pictures[sid] for sid in seeds if sid in pictures][:STRANGER_PHOTOS]
+        if photos:
+            out.append({"key": f"stranger-{len(out) + 1}", "stranger_id": st["id"], "photos": photos})
+    return out
+
+
 def build_night(runs_dir: Path, refs_path: Path, out_root: Path, facility: str, day: str, *, n: int = 20,
                 run_id: str | None = None, test_runs: bool = False, log=print) -> Path | None:
-    """``n`` sample items: the machine's names that differ from the board's (new names and corrections), drawn
-    uniformly. The page only measures: pictures where the
+    """``n`` sample items over every kind of machine decision (owner 2026-12-18, #205): up to ``KIND_QUOTA`` of each of
+    ``correction`` / ``agree`` (the labels file's relabels and agreements), ``unknown`` and ``stranger`` (the night's
+    newpeople file), then ``fill`` (new names: pushed ``known`` promotions) for the rest of ``n``. Each kind is drawn
+    uniformly from its pool sorted by sighting id, seeded by the run id, and the lot is shuffled so the order says
+    nothing about the kind. A picture a human labelled is never drawn. The page only measures: pictures where the
     machine disagrees with a name nobody confirmed go to the correction list (owner 2026-11-13, corrections.py)."""
     night = out_root / f"{facility}_{day}"
     frozen = night / "frozen.json"
@@ -359,30 +436,70 @@ def build_night(runs_dir: Path, refs_path: Path, out_root: Path, facility: str, 
         rows = list(csv.DictReader(fh))
     if rows and "image_url" not in rows[0]:
         raise SystemExit(f"{labels_csv} has no image_url column (written before 0.2.3); draw a later night")
-    pool = sorted((r for r in rows if r["state"] == "known" and r["relation"] in ("promote", "relabel")
-                   and r["human_labeled"] in ("0", "") and r["image_url"].startswith(IMAGE_PREFIX)),
-                  key=lambda r: r["sighting_id"])
+    kind_of = {"promote": "fill", "relabel": "correction", "agree": "agree"}
+    label_pools: dict[str, list] = {"fill": [], "correction": [], "agree": []}
+    for r in sorted(rows, key=lambda r: r["sighting_id"]):
+        if (r["state"] == "known" and r["relation"] in kind_of and r["human_labeled"] in ("0", "")
+                and r["image_url"].startswith(IMAGE_PREFIX)):
+            label_pools[kind_of[r["relation"]]].append(r)
     counts: dict[str, int] = defaultdict(int)
     for r in rows:
         if r["human_labeled"] in ("0", ""):
             counts[f"{r['state']}/{r['relation']}/{r['via']}"] += 1
+    strangers = _offered_strangers(out_root, facility, log)
+    key_of = {s["stranger_id"]: s["key"] for s in strangers}
+    nf = _night_file(runs_dir, facility, day, meta["run_id"], log)
+    got_unknown = nf.get("unknown") if isinstance(nf.get("unknown"), list) else []
+    got_rows = nf.get("rows") if isinstance(nf.get("rows"), list) else []
+
+    def usable(x) -> bool:
+        return isinstance(x, dict) and isinstance(x.get("sighting_id"), str) and isinstance(x.get("url"), str) \
+            and x["url"].startswith(IMAGE_PREFIX)
+
+    unknown_pool = list({x["sighting_id"]: x for x in sorted((x for x in got_unknown if usable(x)),
+                                                            key=lambda x: x["sighting_id"])}.values())
+    stranger_pool = list({x["sighting_id"]: x for x in sorted(
+        (x for x in got_rows if usable(x) and isinstance(x.get("person_id"), str) and x["person_id"] in key_of),
+        key=lambda x: x["sighting_id"])}.values())
+    pools = {**label_pools, "unknown": unknown_pool, "stranger": stranger_pool}
     rng = random.Random(f"verify:{facility}:{day}:{meta['run_id']}")
-    drawn = rng.sample(pool, min(n, len(pool)))
-    items = [{"sighting_id": r["sighting_id"], "url": r["image_url"], "person_id": r["person_id"],
-              "via": r["via"], "face_sim": r["face_sim"], "body_sim": r["body_sim"]} for r in drawn]
+    drawn: list[tuple[str, object]] = []
+    for kind in ("correction", "agree", "unknown", "stranger"):
+        take = min(KIND_QUOTA[kind], len(pools[kind]), max(n - len(drawn), 0))
+        drawn += [(kind, x) for x in rng.sample(pools[kind], take)]
+    drawn += [("fill", x) for x in rng.sample(pools["fill"], min(max(n - len(drawn), 0), len(pools["fill"])))]
+    rng.shuffle(drawn)
+    items = []
+    for kind, r in drawn:
+        if kind == "unknown":
+            items.append({"sighting_id": r["sighting_id"], "url": r["url"], "kind": kind, "person_id": None,
+                          "via": "face", "face_sim": None, "body_sim": None, "best": r.get("best"),
+                          "gate": r.get("gate"), "board_state": r.get("board_state")})
+        elif kind == "stranger":
+            items.append({"sighting_id": r["sighting_id"], "url": r["url"], "kind": kind, "person_id": r["person_id"],
+                          "via": "face", "face_sim": r.get("score"), "body_sim": None,
+                          "stranger_key": key_of[r["person_id"]]})
+        else:
+            items.append({"sighting_id": r["sighting_id"], "url": r["image_url"], "kind": kind,
+                          "person_id": r["person_id"], "via": r["via"], "face_sim": r["face_sim"],
+                          "body_sim": r["body_sim"], "relation": r["relation"]})
     refs = json.loads(Path(refs_path).read_text(encoding="utf-8"))
     data = {
         "facility_id": facility, "day": day, "run_id": meta["run_id"], "model": meta.get("model", ""),
-        "drawn_at": int(time.time()), "n": n, "pool": len(pool), "pool_by_via": _by(pool, "via"),
+        "drawn_at": int(time.time()), "n": n, "pool": sum(len(v) for v in pools.values()),
+        "pool_by_kind": {k: len(v) for k, v in pools.items()},
+        "quota": {**KIND_QUOTA, "fill": max(n - sum(KIND_QUOTA.values()), 0)},
+        "pool_by_via": _by(label_pools["fill"], "via"),
         "counts": dict(sorted(counts.items())), "refs_built_at": refs.get("built_at"), "people": refs["people"],
-        "items": items,
+        "strangers": strangers, "items": items,
     }
     night.mkdir(parents=True, exist_ok=True)
     tmp = night / "frozen.json.tmp"
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, frozen)
     os.chmod(frozen, 0o444)
-    log(f"[verify] {night.name}: drew {len(drawn)} of {len(pool)} new names (run {meta['run_id'][:8]})")
+    by_kind = ", ".join(f"{k} {sum(1 for kk, _ in drawn if kk == k)}" for k in pools)
+    log(f"[verify] {night.name}: drew {len(drawn)} of {data['pool']} decisions ({by_kind}) (run {meta['run_id'][:8]})")
     return frozen
 
 
@@ -407,20 +524,27 @@ def fold_person(pid, merged: dict[str, str]):
 
 
 def score_night(frozen: dict, marks: dict, merged: dict[str, str] | None = None) -> dict:
-    """Right = the answer is the machine's person; wrong = another person, or someone not on the list; can't tell
-    is left out of precision. ``merged`` (:meth:`Store.merged`): merges are followed for the answer and for the machine's
-    name, so a person the backend merged into another after the night was drawn counts as that other person (owner
-    2026-12-16, #158); ``per_person`` is keyed by the survivor, ``wrong_items`` keep what the machine said."""
+    """Right = the answer fits the item's kind; can't tell is left out of precision. A named kind (``fill``,
+    ``correction``, ``agree``, and ``name`` for an item of a night drawn before kinds): the answer is the machine's
+    person, or wrong when it is another person, a confirmed stranger or "someone else". ``stranger``: the answer is the
+    item's confirmed stranger. ``unknown`` ("nobody we know", owner 2026-12-18): the answer is "someone else"; a person
+    or a confirmed stranger is wrong. ``merged`` (:meth:`Store.merged`): merges are followed for the answer and for the
+    machine's name, so a person the backend merged into another after the night was drawn counts as that other person
+    (owner 2026-12-16, #158). ``per_kind`` counts every kind; ``per_via`` and ``per_person`` only the named kinds
+    (``per_person`` is keyed by the survivor); ``wrong_items`` keep what the machine said (a person id, a stranger id,
+    or None for ``unknown``) and the item's ``kind``."""
     m = merged or {}
     by_key = {p["key"]: p["person_id"] for p in frozen["people"]}
     t = {"right": 0, "wrong": 0, "cant_tell": 0, "unanswered": 0}
     per_via: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     per_person: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    per_kind: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     wrong = []
     answers = marks.get("answers") or {}
     for i, it in enumerate(frozen["items"]):
         if it.get("kind") == "check":  # a disagreement an older worker could add (0.2.4-0.2.5 --n-check): not the sample
             continue
+        kind = it.get("kind") or "name"
         a = answers.get(str(i))
         if a is None:
             t["unanswered"] += 1
@@ -428,15 +552,23 @@ def score_night(frozen: dict, marks: dict, merged: dict[str, str] | None = None)
         if a == CANT:
             t["cant_tell"] += 1
             continue
-        pa = by_key.get(a)
-        ok = pa is not None and fold_person(pa, m) == fold_person(it["person_id"], m)
+        if kind == "unknown":
+            ok = a == OTHER
+        elif kind == "stranger":
+            ok = a == it.get("stranger_key")
+        else:
+            pa = by_key.get(a)
+            ok = pa is not None and fold_person(pa, m) == fold_person(it["person_id"], m)
         t["right" if ok else "wrong"] += 1
-        per_via[it["via"]][0 if ok else 1] += 1
-        per_person[fold_person(it["person_id"], m)][0 if ok else 1] += 1
+        per_kind[kind][0 if ok else 1] += 1
+        if kind in NAMED_KINDS:
+            per_via[it["via"]][0 if ok else 1] += 1
+            per_person[fold_person(it["person_id"], m)][0 if ok else 1] += 1
         if not ok:
-            wrong.append({"i": i, "answer": a, "machine": it["person_id"], "via": it["via"],
-                          "face_sim": it["face_sim"], "body_sim": it["body_sim"]})
-    return {**t, "per_via": dict(per_via), "per_person": dict(per_person), "wrong_items": wrong}
+            wrong.append({"i": i, "answer": a, "kind": kind, "machine": it.get("person_id"), "via": it.get("via"),
+                          "face_sim": it.get("face_sim"), "body_sim": it.get("body_sim")})
+    return {**t, "per_via": dict(per_via), "per_person": dict(per_person), "per_kind": dict(per_kind),
+            "wrong_items": wrong}
 
 
 # ------------------------------------------------------------------------ server --
@@ -492,7 +624,8 @@ class Store:
         if not isinstance(body, dict):
             raise ValueError("the answers must come as an object")
         n = len(frozen["items"])
-        allowed = {p["key"] for p in frozen["people"]} | {OTHER, CANT}
+        allowed = ({p["key"] for p in frozen["people"]} | {s["key"] for s in frozen.get("strangers") or []}
+                   | {OTHER, CANT})
         answers = body.get("answers")
         if not isinstance(answers, dict):
             raise ValueError("answers must be an object")
@@ -525,7 +658,12 @@ class Store:
         if fz is None:
             return None
         try:
-            url = fz["items"][a]["url"] if kind == "item" else fz["people"][a]["photos"][b]["url"]
+            if kind == "item":
+                url = fz["items"][a]["url"]
+            elif kind == "sref":  # a confirmed stranger's picture: stranger a, photo b
+                url = fz["strangers"][a]["photos"][b]["url"]
+            else:
+                url = fz["people"][a]["photos"][b]["url"]
         except (IndexError, KeyError):
             return None
         if not url.startswith(IMAGE_PREFIX):
@@ -698,12 +836,22 @@ def page_data(fz: dict, removed: dict | None = None, names: dict | None = None) 
     person without a single labeled picture has no references, so the machine cannot name them either.
     ``ref`` keeps the person's place in ``frozen.json`` for ``/ref/<night>/<ref>/<j>``. ``removed``
     (:func:`load_removed`) hides pictures, never a person: the choices and their keys stay as the night was drawn.
-    ``names`` (:func:`load_names`) are today's, also on a night drawn before they were typed."""
+    ``names`` (:func:`load_names`) are today's, also on a night drawn before they were typed. ``strangers`` (owner
+    2026-12-18, #205): the night's confirmed strangers as extra choices, by their page key, a label ("Confirmed stranger
+    N"), the picture count and dates, and ``sref`` for ``/sref/<night>/<sref>/<j>``: never the stranger's id."""
     people = [{"key": p["key"], "name": _name_of(p, names), "label": person_label(p["key"], _name_of(p, names)),
                "photos": len(p["photos"]), "ref": i, "unconf": unconfirmed_photos(p),
                "removed": removed_photos(p, removed or {}), "days": [str(ph.get("day") or "") for ph in p["photos"]]}
               for i, p in enumerate(fz["people"]) if p["photos"]]
-    return {"day": fz["day"], "n": len(fz["items"]), "people": people}
+    strangers = [{"key": s["key"], "label": stranger_label(s["key"]), "photos": len(s["photos"]), "sref": i,
+                  "days": [str(ph.get("day") or "") for ph in s["photos"]]}
+                 for i, s in enumerate(fz.get("strangers") or [])]
+    return {"day": fz["day"], "n": len(fz["items"]), "people": people, "strangers": strangers}
+
+
+def stranger_label(key: str) -> str:
+    """"Confirmed stranger N" for the page key ``stranger-N``."""
+    return "Confirmed stranger " + key.rsplit("-", 1)[-1]
 
 
 def _label(people: list[dict], pid: str, names: dict | None = None) -> str:
@@ -809,10 +957,10 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                 if data is None:
                     return self._send(404, b"no such picture", "text/plain")
                 return self._send(200, data, "image/jpeg", "private, max-age=3600")
-            if parts[0] in ("img", "ref") and len(parts) in (3, 4) and all(p.isdigit() for p in parts[2:]):
+            if parts[0] in ("img", "ref", "sref") and len(parts) in (3, 4) and all(p.isdigit() for p in parts[2:]):
                 nums = [int(p) for p in parts[2:]]
                 try:
-                    data = store.image(parts[1], "item" if parts[0] == "img" else "ref", *nums)
+                    data = store.image(parts[1], {"img": "item", "ref": "ref", "sref": "sref"}[parts[0]], *nums)
                 except Exception:
                     return self._send(502, b"picture could not be fetched", "text/plain")
                 if data is None:
@@ -1023,18 +1171,43 @@ def _wrong_page_number(text: str) -> int:
     return max(1, int(m.group(2).lstrip("0")[:12] or "0"))
 
 
+KIND_ROWS = (("New names (board left them unnamed)", ("fill", "name")),
+             ("Corrections of the board's name", ("correction",)),
+             ("Board names the machine agreed with", ("agree",)), ("Confirmed strangers", ("stranger",)),
+             ("Nobody we know", ("unknown",)))  # the list page's table "By kind of decision", in this order
+
+
+def _nz(v) -> str:
+    return "" if v is None else str(v)
+
+
+def _machine_text(names: dict, stranger_of: dict, night: str, x: dict) -> str:
+    """What the machine said on a wrong item, for the list page: the person's label, "confirmed stranger N" or
+    "nobody we know"."""
+    if x.get("kind") == "unknown":
+        return "nobody we know"
+    if x.get("kind") == "stranger":
+        return stranger_of.get((night, x["machine"]), "confirmed stranger")
+    return names.get(x["machine"], x["machine"][-6:])
+
+
 def index_html(store: Store, wrong_page: int = 1) -> str:
     e = html.escape
     rows, tot_via, tot_person, wrong_rows = [], defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0]), []
+    tot_kind: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     typed, merged = store.names(), store.merged()
     names = {}  # person_id -> label
     answer_label: dict[tuple[str, str], str] = {}  # (night, key) -> the label of the person that answer names
+    stranger_of: dict[tuple[str, str], str] = {}  # (night, stranger id) -> "confirmed stranger N"
     to_check: list[str] = []  # the nights not yet submitted, newest first (store.nights() is)
     finished = 0  # nights submitted
     for night in store.nights():
         fz, mk = store.frozen(night), store.marks(night)
         names.update({p["person_id"]: person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
         answer_label.update({(night, p["key"]): person_label(p["key"], _name_of(p, typed)) for p in fz["people"]})
+        for st in fz.get("strangers") or []:
+            answer_label[(night, st["key"])] = stranger_label(st["key"]).lower()
+            stranger_of[(night, st["stranger_id"])] = stranger_label(st["key"]).lower()
         done = bool(mk.get("submitted"))
         if not done:
             to_check.append(night)
@@ -1053,6 +1226,9 @@ def index_html(store: Store, wrong_page: int = 1) -> str:
             for p, (r, w) in sc["per_person"].items():
                 tot_person[p][0] += r
                 tot_person[p][1] += w
+            for k, (r, w) in sc["per_kind"].items():
+                tot_kind[k][0] += r
+                tot_kind[k][1] += w
             for x in sc["wrong_items"]:
                 wrong_rows.append((night, fz["day"], x))
 
@@ -1065,19 +1241,29 @@ def index_html(store: Store, wrong_page: int = 1) -> str:
         return "".join(out) or "<tr><td colspan=5 class=muted>no finished nights yet</td></tr>"
 
     head = "<tr><th>{}</th><th>right</th><th>wrong</th><th>share right</th><th>at least (97.5 %)</th></tr>"
-    nights_head = "<tr><th>night</th><th>new names</th><th>sample</th><th>status</th><th>result</th><th>reviewer</th></tr>"
+    nights_head = "<tr><th>night</th><th>decisions</th><th>sample</th><th>status</th><th>result</th><th>reviewer</th></tr>"
     older = rows[NIGHTS_SHOWN:]
     older_html = (f"<details><summary>{len(older)} older night(s)</summary><table>{nights_head}{''.join(older)}</table>"
                   f"</details>") if older else ""
 
-    # the one results line over every finished night: the "by how the name was made" totals, summed
-    right, wrong = sum(r for r, _ in tot_via.values()), sum(w for _, w in tot_via.values())
+    # the one results line over every finished night: the new names (fill, and "name" of a night drawn before kinds)
+    right, wrong = sum(tot_kind[k][0] for k in ("fill", "name")), sum(tot_kind[k][1] for k in ("fill", "name"))
     if not finished:
         results_line = "<p class=muted>no finished nights yet</p>"
     else:
         share = (f" · {_pct(right / (right + wrong))} right · at least {_pct(cp_lower(right, right + wrong))}"
                  if right + wrong else "")
-        results_line = f"<p><span class=ok>{right} right</span> · <span class=bad>{wrong} wrong</span>{share}</p>"
+        results_line = (f"<p>New names: <span class=ok>{right} right</span> · <span class=bad>{wrong} wrong</span>"
+                        f"{share}</p>")
+
+    def kind_row(label, kinds):
+        r, w = sum(tot_kind[k][0] for k in kinds), sum(tot_kind[k][1] for k in kinds)
+        if not r + w:
+            return f"<tr><td>{label}</td><td colspan=4 class=muted>no answers yet</td></tr>"
+        return (f"<tr><td>{label}</td><td>{r}</td><td>{w}</td><td>{_pct(r / (r + w))}</td>"
+                f"<td>{_pct(cp_lower(r, r + w))}</td></tr>")
+
+    kinds_html = "".join(kind_row(label, kinds) for label, kinds in KIND_ROWS)
 
     pages = max(1, -(-len(wrong_rows) // WRONG_PER_PAGE))
     page = min(max(wrong_page, 1), pages)
@@ -1085,9 +1271,9 @@ def index_html(store: Store, wrong_page: int = 1) -> str:
     wrong_html = "".join(
         f"<tr><td><a href='/n/{e(night)}'>{e(day)}</a></td><td><img class=zoomable loading=lazy alt='{e(day)}' "
         f"src='/img/{e(night)}/{x['i']}' style='height:120px'></td>"
-        f"<td>machine: {e(names.get(x['machine'], x['machine'][-6:]))}<br>answer: "
+        f"<td>machine: {e(_machine_text(names, stranger_of, night, x))}<br>answer: "
         f"{e(answer_label.get((night, x['answer']), x['answer']))}</td>"
-        f"<td class=muted>{e(x['via'])} face {e(str(x['face_sim']))} body {e(str(x['body_sim']))}</td></tr>"
+        f"<td class=muted>{e(str(x['via']))} face {e(_nz(x['face_sim']))} body {e(_nz(x['body_sim']))}</td></tr>"
         for night, day, x in shown) or "<tr><td class=muted>none</td></tr>"
     pager = ""
     if pages > 1:
@@ -1112,10 +1298,12 @@ def index_html(store: Store, wrong_page: int = 1) -> str:
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Nightly name check</title>{_STYLE}{_INDEX_STYLE}</head>
 <body><main>{_ZOOM}<h2>Nightly name check</h2>
-<p class=muted>A random sample of each night's new names: say who each picture shows, and the page measures how often the machine is right.</p>
+<p class=muted>A random sample of each night's machine decisions, of every kind (new names, corrections, agreed names,
+confirmed strangers, "nobody we know"): say who each picture shows, and the page measures how often the machine is right.</p>
 <details><summary>How it works</summary>
-<p class=muted>Each night, a random sample of the new names the machine gave (labels are still hidden in the app):
-it measures how often the machine is right.
+<p class=muted>Each night, a random sample covering every kind of decision the machine made: new names, corrections of the
+board's name, names it agreed with, confirmed strangers and "nobody we know" (labels are still hidden in the app). The page
+does not say which kind a picture is: it measures how often the machine is right.
 Open a night, say who each picture shows, then press "I'm done". Results appear only after that.
 Click any picture to see it larger.</p>
 <p class=muted>"At least" is the one-sided 97.5 % lower bound: with 0 wrong it reaches 98 % only after 183 answers.</p>
@@ -1123,6 +1311,7 @@ Click any picture to see it larger.</p>
 <h3>To do</h3>
 <div class=todo>{''.join(cards)}</div>{gone_html}
 <h3>Results</h3>{results_line}
+<h4>By kind of decision</h4><table>{head.format('kind of decision')}{kinds_html}</table>
 <details><summary>By how the name was made, and by person</summary>
 <h4>All finished nights, by how the name was made</h4><table>{head.format('via')}{tally(tot_via, lambda k: k)}</table>
 <h4>By the person the machine named</h4><table>{head.format('person')}{tally(tot_person, lambda k: names.get(k, k[-6:]))}</table>
@@ -1155,8 +1344,8 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <div class="bar"><a href="/">← all nights</a><b id="title"></b><span id="progress"></span>
 <label class="muted">Your name <input id="reviewer" maxlength="40" style="width:9em"></label><span id="status" class="muted"></span></div>
 <p class="muted">Compare each picture with the reference pictures below and pick who it is. If it shows two people, answer
-for the main one. Keys: 1–9 pick a person, o = someone else, x = can't tell, ← → move. Click any picture to see it
-larger. A reference picture that doesn't show its person can be removed from there.</p>
+for the main one. Keys: 1–9 pick one of the numbered choices, o = someone else, x = can't tell, ← → move. Click any
+picture to see it larger. A reference picture that doesn't show its person can be removed from there.</p>
 <div class="refs" id="refs"></div>
 <div class="stage"><div><img id="pic" alt="picture"></div><div class="choices" id="choices" style="min-width:16em"></div></div>
 <div class="bar"><button id="prev">← Back</button><button id="next">Next →</button><button id="done">I'm done</button></div>
@@ -1174,18 +1363,27 @@ const post = what => change => fetch("/n/" + NIGHT + "/" + what, {method: "POST"
   body: JSON.stringify(Object.assign({reviewer: $("reviewer").value}, change))});
 const postRef = post("refs"), postName = post("name");
 const named = p => a => { p.name = a.name; p.label = a.label; drawRefs(); drawChoices(); };
+const STR = D.strangers || [];  // confirmed strangers: extra choices after the people, with pictures but no name or remove button
+const strSrc = s => j => "/sref/" + NIGHT + "/" + s.sref + "/" + j;
+const entries = () => D.people.map(p => ({v: p.key, label: p.label})).concat(STR.map(s => ({v: s.key, label: s.label})));
 function drawRefs(){ $("refs").replaceChildren();
   D.people.forEach((p, i) => { const row = document.createElement("div"); row.className = "ref";
     const b = document.createElement("b"); b.textContent = (i + 1) + ". " + p.label; row.appendChild(b);
     row.appendChild(nameButton(btn => nameBox(btn, p, name => postName({ref: p.ref, name: name}), named(p))));
     refRow(row, p, refSrc(p), shownRemoved.has(i), on => { if (on) shownRemoved.add(i); else shownRemoved.delete(i); drawRefs(); },
       j => zoomRef(p, j, refSrc(p), b.textContent, postRef, drawRefs));
+    $("refs").appendChild(row); });
+  STR.forEach((s, i) => { const row = document.createElement("div"); row.className = "ref";
+    const b = document.createElement("b"); b.textContent = (D.people.length + i + 1) + ". " + s.label; row.appendChild(b);
+    refRow(row, s, strSrc(s), false, () => {}, j => zoom(strSrc(s)(j), b.textContent + " · picture " + (j + 1) + " of " + s.photos
+      + ((s.days || [])[j] ? " · taken " + s.days[j] : "")));
     $("refs").appendChild(row); }); }
 drawRefs();
 $("pic").onclick = () => { if (seen.has(cur)) zoom($("pic").src, "Picture " + (cur + 1) + " of " + D.n); };
 function drawChoices(){ $("choices").replaceChildren();
-  D.people.map((p, i) => ({v: p.key, label: (i + 1) + ". " + p.label}))
-    .concat([{v: "other", label: "o. Stranger or someone else"}, {v: "cant_tell", label: "x. Can't tell"}])
+  entries().map((c, i) => ({v: c.v, label: (i + 1) + ". " + c.label}))
+    .concat([{v: "other", label: STR.length ? "o. Someone else (none of these)" : "o. Stranger or someone else"},
+      {v: "cant_tell", label: "x. Can't tell"}])
     .forEach(c => { const b = document.createElement("button"); b.textContent = c.label; b.dataset.v = c.v;
       b.classList.toggle("on", marks.answers[String(cur)] === c.v);
       b.onclick = () => { b.blur(); answer(c.v); }; $("choices").appendChild(b); }); }  // blur: Enter must not repeat it
@@ -1224,7 +1422,7 @@ $("reviewer").onchange = () => { try { localStorage.setItem("reviewer", $("revie
 try { $("reviewer").value = localStorage.getItem("reviewer") || ""; } catch (e) {}
 document.addEventListener("keydown", ev => { if (Z.open || ev.target.tagName === "INPUT") return; const k = ev.key.toLowerCase();
   if (k === "arrowleft") return $("prev").onclick(); if (k === "arrowright") return $("next").onclick();
-  if (/^[1-9]$/.test(k) && D.people[+k - 1]) return answer(D.people[+k - 1].key);
+  if (/^[1-9]$/.test(k) && entries()[+k - 1]) return answer(entries()[+k - 1].v);
   if (k === "o") return answer("other"); if (k === "x") return answer("cant_tell"); });
 window.addEventListener("beforeunload", ev => { if (pending) { ev.preventDefault(); ev.returnValue = ""; } });
 fetch("/n/" + NIGHT + "/marks").then(r => r.json()).then(m => { marks = m; marks.answers = m.answers || {};

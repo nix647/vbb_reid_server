@@ -23,6 +23,8 @@ import pytest
 from helpers import FACE_ID, basis, near, unit
 from test_newpeople import DIM, Faces, add_listed
 from test_newpeople_page import DAY, FAC, FakeClient, World
+from test_newpeople_page import _row as _pulled_row
+from vbb_reid_server.api import day_start_ms
 from vbb_reid_server import strangers
 from vbb_reid_server.newpeople import Assigned, Face, NightBars, Params
 
@@ -603,35 +605,79 @@ def _night(tmp_path, root, **kw):
     return strangers.night(client, FAC, DAY, verify_root=root, runs_dir=tmp_path / "runs", emb_root=tmp_path / "emb", **kw)
 
 
-def test_with_no_registry_night_returns_at_once_before_any_client_call_or_other_read(tmp_path, root, monkeypatch):
-    def boom(*a, **k):
-        raise AssertionError("night must return before it reads anything else")
+def _nobody_world(tmp_path, *, days=(DAY,)):
+    """Real run, label and face files of facility 3: on each of ``days`` two listed people (six pictures each, named by
+    face, exact vectors with a shared part so the night's gate is 0.36) and two far pictures nobody knows."""
+    w = World(tmp_path)
+    e = np.eye(32)
+    vecs, rows = {}, {}
+    for day in days:
+        labels = []
+        for who, axis in (("pA", 0), ("pB", 1)):
+            for i in range(6):
+                sid = f"{day}-{who}{i}"
+                vecs[sid] = 0.8 * e[axis] + 0.6 * e[2]
+                labels.append([sid, "known", who, "face"])
+        for i in range(2):
+            vecs[f"{day}-far{i}"] = e[5 + i]
+        w.run(day, labels)
+        w.faces(day, {sid: v for sid, v in vecs.items() if sid.startswith(day)})
+        rows[day] = [_pulled_row(sid) for sid in vecs if sid.startswith(day)]
+    return w, rows
 
-    monkeypatch.setattr(strangers, "window_faces", boom)
-    monkeypatch.setattr(strangers, "assign", boom)
-    monkeypatch.setattr(strangers, "_night_inputs", boom)
-    client = FakeClient()
-    assert _night(tmp_path, root, client=client) == {"status": "no_registry", "rows": [], "summary": {}}
-    assert client.pulled == [] and client.since == []
+
+def test_with_no_registry_night_gives_the_probe_days_far_clear_faces_as_unknown_calls_and_no_rows(tmp_path, root):
+    w, rows = _nobody_world(tmp_path, days=(DAY0, DAY))
+    client = FakeClient(rows)
+    got = strangers.night(client, FAC, DAY, verify_root=root, runs_dir=w.runs, emb_root=w.emb, log=lambda line: None)
+    assert (got["status"], got["rows"]) == ("no_registry", [])
+    assert [c["sighting_id"] for c in got["unknown"]] == [f"{DAY}-far0", f"{DAY}-far1"]  # none of the earlier night
+    assert all(c["gate"] == 0.36 and c["best"] == 0.0 and c["board_state"] == "uncertain" for c in got["unknown"])
+    assert got["summary"] == {"unknown": 2, "unknown_board_named": 0}
     assert not root.exists()  # not even a folder was made
 
 
-def test_a_registry_of_another_facility_or_without_an_active_stranger_gives_its_status_without_reading_the_window(
+def test_with_no_registry_the_window_read_is_the_probe_night_alone_whatever_nights_says(tmp_path, root):
+    w, rows = _nobody_world(tmp_path, days=(DAY0, DAY))
+    client = FakeClient(rows)
+    strangers.night(client, FAC, DAY, verify_root=root, runs_dir=w.runs, emb_root=w.emb, nights=7, log=lambda line: None)
+    assert client.pulled == [DAY] and client.since == [day_start_ms(DAY, "Asia/Shanghai")]
+
+
+def test_with_an_active_stranger_the_window_read_is_all_the_nights_asked_for(tmp_path, root):
+    w, rows = _nobody_world(tmp_path, days=(DAY0, DAY))
+    _put(root, _registry([_st("a", sources=[_src(B1, np.eye(32)[[9, 10]])])], dim=32))
+    client = FakeClient(rows)
+    strangers.night(client, FAC, DAY, verify_root=root, runs_dir=w.runs, emb_root=w.emb, nights=2, log=lambda line: None)
+    assert client.pulled == [DAY0, DAY]
+
+
+def test_with_an_active_stranger_the_unknown_calls_come_from_the_probe_day_alone_not_the_earlier_nights(tmp_path, root):
+    w, rows = _nobody_world(tmp_path, days=(DAY0, DAY))  # both nights have two far clear faces nobody knows
+    _put(root, _registry([_st("a", sources=[_src(B1, np.eye(32)[[9, 10]])])], dim=32))  # far from all of them
+    got = strangers.night(FakeClient(rows), FAC, DAY, verify_root=root, runs_dir=w.runs, emb_root=w.emb, nights=2,
+                          log=lambda line: None)
+    assert [c["sighting_id"] for c in got["unknown"]] == [f"{DAY}-far0", f"{DAY}-far1"]
+
+
+def test_a_registry_of_another_facility_or_without_an_active_stranger_gives_its_status_and_reads_the_probe_night_only(
         tmp_path, root, monkeypatch):
     calls = _stub(monkeypatch)
     _put(root, _registry([_st("a")], facility="9"))
-    assert _night(tmp_path, root) == {"status": "other_facility", "rows": [], "summary": {}}
+    assert _night(tmp_path, root) == {"status": "other_facility", "rows": [], "summary": {"unknown": 0,
+                                      "unknown_board_named": 0}, "unknown": [], "urls": {}}
     _put(root, _registry([_st("a", status="withdrawn"), _st("b", status="retired")]))
-    assert _night(tmp_path, root) == {"status": "no_active", "rows": [], "summary": {}}
+    assert _night(tmp_path, root)["status"] == "no_active"
     _put(root, _registry([]))
     assert _night(tmp_path, root)["status"] == "no_active"
-    assert calls["window"] == [] and calls["assign"] == []
+    assert [kw["nights"] for _, _, kw in calls["window"]] == [1, 1, 1] and calls["assign"] == []
 
 
 def test_a_night_whose_run_used_another_face_model_or_none_gives_other_model_and_no_rows(tmp_path, root, monkeypatch):
     _put(root, _registry([_st("a")]))
     calls = _stub(monkeypatch, faces=[_face("s1")], joins={"s1": (A_ID, 0.9)}, models={DAY: "another-model"})
-    assert _night(tmp_path, root) == {"status": "other_model", "rows": [], "summary": {}}
+    got = _night(tmp_path, root)
+    assert (got["status"], got["rows"]) == ("other_model", []) and calls["assign"] == []
     calls = _stub(monkeypatch, faces=[_face("s1")], joins={"s1": (A_ID, 0.9)}, models={DAY0: FACE_ID})
     assert _night(tmp_path, root)["status"] == "other_model" and calls["assign"] == []
 
@@ -851,7 +897,8 @@ def test_a_night_whose_own_files_cannot_be_read_says_so_and_never_reaches_the_ru
            "days_of": {"old": DAY0}, "info": {"old": _meta(day=DAY0)}, "models": {DAY0: FACE_ID}}
     monkeypatch.setattr(strangers, "window_faces", lambda *a, **k: win)
     monkeypatch.setattr(strangers, "assign", lambda *a, **k: pytest.fail("the rule ran on a night that was not read"))
-    assert _night(tmp_path, root) == {"status": "night_unreadable", "rows": [], "summary": {"why": "no_run"}}
+    assert _night(tmp_path, root) == {"status": "night_unreadable", "rows": [], "summary": {"why": "no_run"},
+                                      "unknown": [], "urls": {}}
 
 
 def test_the_card_counts_include_the_days_pictures_that_have_no_usable_face_and_leave_out_other_days(
@@ -883,15 +930,16 @@ def test_the_faces_of_a_night_whose_run_used_another_face_model_are_not_given_to
     assert _night(tmp_path, root)["status"] == "ok" and seen == [["new"]]
 
 
-def _night_with_the_real_assign(tmp_path, root, monkeypatch, fx, strangers_vecs):
-    """The window is ``fx``'s faces (fillers included) and the registry holds one stranger made of ``strangers_vecs``."""
+def _night_with_the_real_assign(tmp_path, root, monkeypatch, fx, strangers_vecs, *, meta=None, urls=None):
+    """The window is ``fx``'s faces (fillers included) and the registry holds one stranger made of ``strangers_vecs``.
+    ``meta``: per picture, what replaces its ``_meta()``; ``urls``: the window's links."""
     reg = _registry([_st("a", sources=[{"built_at": B1, "groups": [0], "vectors": strangers._encode(strangers_vecs),
                                         "seeds": [{"sighting_id": f"seed{i}", "day": DAY} for i in range(len(strangers_vecs))]}])],
                     dim=DIM)
     _put(root, reg)
     faces = fx.all()
-    win = {"days": [DAY], "faces": faces, "failed": {}, "urls": {}, "days_of": {f.sid: f.day for f in faces},
-           "info": {f.sid: _meta() for f in faces}, "models": {DAY: FACE_ID}}
+    win = {"days": [DAY], "faces": faces, "failed": {}, "urls": dict(urls or {}), "days_of": {f.sid: f.day for f in faces},
+           "info": {f.sid: _meta() for f in faces} | dict(meta or {}), "models": {DAY: FACE_ID}}
     monkeypatch.setattr(strangers, "window_faces", lambda *a, **k: win)
     return _night(tmp_path, root, now=lambda: 1234.9)
 
@@ -924,14 +972,86 @@ def test_with_the_real_assign_a_stranger_whose_look_alikes_humans_named_as_one_p
     assert (a["status"], a["named_as"], a["retired_at"]) == ("retired", "pListed", 1234)
 
 
+def _unknown_world(tmp_path, root, monkeypatch, *, meta=None, urls=None):
+    """Listed people, eight pictures of a confirmed stranger (they join it) and four of somebody else (they do not).
+    -> (what night returned, the sids that joined, the sids that did not)."""
+    fx = Faces()
+    add_listed(fx, DAY)
+    joined = fx.add(DAY, "u0-", [fx.outside_vec(0) for _ in range(8)])
+    free = fx.add(DAY, "u1-", [fx.outside_vec(1) for _ in range(4)])
+    seeds = np.stack([fx.outside_vec(0) for _ in range(6)])
+    return _night_with_the_real_assign(tmp_path, root, monkeypatch, fx, seeds, meta=meta, urls=urls), joined, free
+
+
+def test_with_the_real_assign_a_picture_that_joined_a_stranger_is_not_an_unknown_call_and_one_that_did_not_is(
+        tmp_path, root, monkeypatch):
+    got, joined, free = _unknown_world(tmp_path, root, monkeypatch)
+    assert [r["sighting_id"] for r in got["rows"]] == sorted(joined)
+    assert [c["sighting_id"] for c in got["unknown"]] == sorted(free)
+    assert got["summary"]["unknown"] == 4 and got["summary"]["unknown_board_named"] == 0
+
+
+def test_a_picture_with_a_human_overlay_or_a_row_in_the_labels_file_is_not_an_unknown_call(tmp_path, root, monkeypatch):
+    free = [f"{DAY}-u1-{i:03d}" for i in range(4)]
+    got, _, built = _unknown_world(tmp_path, root, monkeypatch,
+                                   meta={free[0]: _meta(human=True), free[1]: _meta(labelled=True)})
+    assert built == free and [c["sighting_id"] for c in got["unknown"]] == free[2:]
+
+
+def test_an_unknown_call_carries_the_boards_state_and_the_link_from_the_window_and_the_rows_stay_without_a_link(
+        tmp_path, root, monkeypatch):
+    sids = [f"{DAY}-u0-{i:03d}" for i in range(8)] + [f"{DAY}-u1-{i:03d}" for i in range(4)]
+    urls = {sid: f"https://example.test/{sid}.jpg" for sid in sids}
+    del urls[sids[-1]]  # one picture without a link
+    got, joined, free = _unknown_world(tmp_path, root, monkeypatch, urls=urls, meta={
+        free_sid: _meta(board_state=state) for free_sid, state in
+        zip(sids[8:], ("known", "stranger", "uncertain", "known"))})
+    calls = {c["sighting_id"]: c for c in got["unknown"]}
+    assert (calls[free[0]]["board_state"], calls[free[1]]["board_state"]) == ("known", "stranger")
+    assert calls[free[0]]["url"] == urls[free[0]] and calls[free[3]]["url"] is None
+    assert all(set(c) == {"sighting_id", "board_state", "best", "gate", "url"} for c in calls.values())
+    assert all(c["best"] == 0.0 and 0 < c["gate"] < 1 and c["gate"] == round(c["gate"], 5) for c in calls.values())
+    assert got["summary"]["unknown_board_named"] == 2
+    assert all("url" not in r for r in got["rows"])  # what the backend takes is unchanged
+    assert got["urls"] == {sid: urls[sid] for sid in joined + free[:3]}  # the pictures of rows and calls with a link
+
+
+def test_with_the_real_assign_the_pictures_of_a_retired_stranger_are_not_unknown_calls(tmp_path, root, monkeypatch):
+    fx = Faces()
+    add_listed(fx, DAY)
+    fx.add(DAY, "u-", [fx.outside_vec(0) for _ in range(8)])
+    fx.add(DAY, "h-", [fx.outside_vec(0) for _ in range(3)], human=True, human_person="pListed")
+    seeds = np.stack([fx.outside_vec(0) for _ in range(6)])
+    got = _night_with_the_real_assign(tmp_path, root, monkeypatch, fx, seeds)
+    assert got["rows"] == [] and got["summary"]["retired"] == ["aaaa"]
+    assert got["unknown"] == []  # they joined the stranger that was retired tonight: known pictures all the same
+
+
+def test_with_another_face_model_there_are_no_rows_but_the_unknown_calls_are_still_made(tmp_path, root, monkeypatch):
+    fx = Faces()
+    add_listed(fx, DAY)
+    free = fx.add(DAY, "u1-", [fx.outside_vec(1) for _ in range(4)])
+    faces = fx.all()
+    win = {"days": [DAY], "faces": faces, "failed": {}, "urls": {}, "days_of": {f.sid: f.day for f in faces},
+           "info": {f.sid: _meta() for f in faces}, "models": {DAY: "another-model"}}
+    monkeypatch.setattr(strangers, "window_faces", lambda *a, **k: win)
+    monkeypatch.setattr(strangers, "assign", lambda *a, **k: pytest.fail("the rule ran on another face model"))
+    _put(root, _registry([_st("a")]))
+    got = _night(tmp_path, root)
+    assert (got["status"], got["rows"]) == ("other_model", [])
+    assert [c["sighting_id"] for c in got["unknown"]] == sorted(free) and got["summary"]["unknown"] == 4
+
+
 # ----------------------------------------------------------------------------------------------- report --
-def _record(runs, day, *, run="abcd1234", facility=FAC, status="ok", rows=(), cards=None, mtime=None):
+def _record(runs, day, *, run="abcd1234", facility=FAC, status="ok", rows=(), cards=None, mtime=None, unknown=None):
     path = runs / f"newpeople_{facility}_{day}_{run}.json"
-    path.write_text(json.dumps({"run_id": run + "-full", "day": day, "status": status,
-                                "rows": [{"sighting_id": f"sidZ{i}", "person_id": pid, "score": 0.8}
-                                         for i, pid in enumerate(rows)],
-                                "summary": {"join_bar": 0.6, "nights": [], "strangers": [], "retired": [],
-                                            "cards": cards or {}}}))  # night()'s summary, as run.py writes it
+    body = {"run_id": run + "-full", "day": day, "status": status,
+            "rows": [{"sighting_id": f"sidZ{i}", "person_id": pid, "score": 0.8} for i, pid in enumerate(rows)],
+            "summary": {"join_bar": 0.6, "nights": [], "strangers": [], "retired": [],
+                        "cards": cards or {}}}  # night()'s summary, as run.py writes it
+    if unknown is not None:
+        body["unknown"] = unknown
+    path.write_text(json.dumps(body))
     if mtime is not None:
         os.utime(path, (mtime, mtime))
     return path
@@ -951,6 +1071,22 @@ def test_the_report_gives_per_day_the_status_rows_per_stranger_tail_and_per_came
                      f"{DAY0}: no stranger record"]
     text = "\n".join(lines)
     assert not re.search(r"m_[0-9a-f]{12}", text) and "sidZ" not in text
+
+
+def test_the_report_adds_one_line_with_the_unknown_calls_and_those_on_board_named_pictures_when_the_file_has_them(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    calls = [{"sighting_id": f"sidZ{i}", "board_state": state, "best": 0.1, "gate": 0.4, "url": None}
+             for i, state in enumerate(("known", "stranger", "known", "uncertain", "known"))]
+    _record(runs, DAY, rows=[A_ID], unknown=calls)
+    _record(runs, DAY0, rows=[A_ID])
+    with_calls, without = strangers.report(runs, FAC, [DAY]), strangers.report(runs, FAC, [DAY0])
+    assert with_calls == [f"{DAY}: ok, 1 row(s)", "  stranger ..aaaa: 1 row(s)",
+                          "  nobody we know: 5 (on board-named pictures: 3)"]
+    assert without == [f"{DAY0}: ok, 1 row(s)", "  stranger ..aaaa: 1 row(s)"]
+    assert "sidZ" not in "\n".join(with_calls)
+    _record(runs, DAY, unknown=[])
+    assert strangers.report(runs, FAC, [DAY])[-1] == "  nobody we know: 0 (on board-named pictures: 0)"
 
 
 def test_the_newest_record_of_a_day_wins_a_record_of_another_facility_is_ignored_and_a_damaged_one_is_skipped(tmp_path):

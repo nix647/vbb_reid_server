@@ -85,6 +85,8 @@ class Params:
     dup_share: float = 0.25   # see "Disputes"
     body_topk: int = 3
     hard_share: float = 0.25  # share of the least clear faces judged by bars of their own (F5); 0 = one class
+    stranger_face_bar: float = 0.36   # a face name on a picture the board called a stranger needs this score; only
+                                      # regroup_night reads it (the visitor rule, see Wiring W2)
 
 @dataclass(frozen=True)
 class Name:
@@ -127,7 +129,8 @@ class Result:
 def regroup(items: Iterable[Item], params: Params = Params()) -> Result: ...
 ```
 
-`Params.__post_init__` rejects `fmr` outside (0, 1), `dup_share` outside (0, 1], `hard_share` outside [0, 1),
+`Params.__post_init__` rejects `fmr` outside (0, 1), `dup_share` outside (0, 1], `hard_share` and `stranger_face_bar`
+outside [0, 1),
 `min_core` below 2 (a group of one cannot be scored without itself) and the other counts below 1. A person string
 containing `|` raises `ValueError`: `|` joins the names of a disputed set.
 
@@ -478,6 +481,14 @@ activated, as now.
     answer's via `, confidence=score, margin=None, face_sim=` score when via face `, body_sim=` score when via body
     `, evidence={"reason", "floor", "others"})`. A probe with a human overlay gets its row in the file like any other;
     the run never pushes it (unchanged rule of `run.py`).
+  - **The visitor rule** (owner 2026-12-18, #196; plan decision 44). A probe whose `board_state` is `stranger`, named via
+    face with a score below `Params.stranger_face_bar` (0.36; a missing score counts as below), gets no row. Names via
+    body, and face names on pictures the board called `known` or `uncertain`, are unchanged. The returned `summary` gains
+    `withheld_board_stranger`, the number of rows left out this way. Why: on office-linaro the nightly path "always tries
+    to match" a visitor to one of the 4 registered people. Of the visitor pictures a person checked, the machine named 4 by
+    face (scores 0.25, 0.29, 0.32, 0.35, three of them on pictures the board had called a stranger) and 3 by clothes
+    (0.95-0.96); the board-stranger pictures it named correctly scored 0.40-0.53. On the checked pictures the bar stops 3
+    of the 4 face-named visitors and costs 0 of 272 right face names. Clothes names are not touched: no rule was found.
 - **W3. `run_night`.** Pulls each earlier night of the look-back (`BackendClient.pull_sightings`; a failed pull is
   `None`), calls `regroup_night`, and pushes relabels as names: the forcing of `allow_relabel` off goes. It writes
   the same files as now (labels CSV with the same columns, `label_check` empty; staff CSV; run JSON). The run JSON
@@ -794,8 +805,8 @@ nightly step's retirement (N14).
   `status = retired`, `retired_at`, `named_as` = that person. With `write` the registry is saved (the change re-applied on
   the copy read inside the lock); without it nothing is written. Either way a stranger retired tonight gives no rows tonight.
   A retired stranger never comes back by itself (see the limits).
-- **Rows** (`strangers.night`). Statuses: `no_registry` (no file: returned before any network call or other file read),
-  `other_facility`, `no_active`, `night_unreadable` (tonight's own run record, labels file, face cache or pull could not
+- **Rows** (`strangers.night`). Statuses: `no_registry` (no file; the step still reads the probe night, see "Nobody we
+  know" below), `other_facility`, `no_active`, `night_unreadable` (tonight's own run record, labels file, face cache or pull could not
   be read; the summary's `why` is the night's status), `other_model` (tonight's run record names another face model than
   the registry's: its
   vectors would mean something else), `ok`. The faces of an EARLIER night of the window whose run used another face
@@ -814,6 +825,27 @@ nightly step's retirement (N14).
   `from_uncertain` (rows there whose picture the board did not call stranger). Every pulled picture of the day is
   counted, with or without a usable face (`window_faces`'s `info` lists them all), so the numbers are the cards the app
   would show for that camera and day.
+- **N15. "Nobody we know" calls** (`newpeople.unknown`, then `strangers.night`; owner 2026-12-18, plan decisions 45-46).
+  The machine says explicitly which pictures show nobody it knows, so the check page can ask whether it was right. The
+  faces are prepared (N0) and the nights judged (N1-N4) exactly as `discover` and `assign` do. A face is a call when its
+  night is used, it is among the night's clearest share (N1), it is not `named`, has no human overlay, and its best likeness
+  to the night's listed people is below the night's gate: exactly the night's candidates. `unknown(faces, params, skip)`
+  returns `{sid: (best, gate)}`; a night that is not used (`no_listed`, `no_pairs`) gives none; a sid in `skip` is left out.
+  In the nightly step the calls are made on the PROBE DAY's faces only, for every status that read the window, with a
+  registry or without one; `skip` is every picture that joined any stranger of the window, retired tonight or not (it is
+  known). Pictures with no entry in the pull, with a human overlay or with any row in the night's labels file are dropped.
+  Without an active stranger of this facility the step reads one night, not `nights`: only the probe day matters then.
+  Each call is `{"sighting_id", "board_state", "best", "gate", "url"}` (scores rounded to 5 places, `url` the picture's
+  link or null). The step returns them as `unknown`, and `urls` (`{sid: link}` for its rows and calls, so the pushed rows
+  stay as the backend takes them); the summary gains `unknown` and `unknown_board_named` (calls on pictures the board
+  named as a registered person: what a future correction of the board's name would have to decide, plan decision 45).
+  `run` writes `newpeople_<facility>_<day>_<run>.json` every night it has a verify root, registry or not:
+  `{"run_id", "day", "status" (the step's, or "error"), "rows": [{"sighting_id", "person_id", "score", "url"}],
+  "unknown": [...], "summary"}`; a file from before this change has no `unknown` and no `url`, which a reader treats as
+  none. `run` leaves out of `unknown` a picture the run named itself, and counts `unknown` in the run's counts. A failure
+  of the step on a site with a registry keeps its old meaning (`stranger_error`, the guard line). On a site without one
+  the calls are only for measuring: the failure counts `unknown_error` and adds no guard line, so it never marks the
+  night's names suspect. `report` prints one more line per day when the file has `unknown`.
 
 **What the reviewer's pictures are used for.** Only the shown pictures that are seeds and that nobody marked "not this
 person". They become the stranger's fixed vectors. Pictures that joined a group afterwards (the grown ones) and every
