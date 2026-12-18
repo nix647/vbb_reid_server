@@ -7,6 +7,10 @@
 # VBB_RUN_TEST=1 is DHW's test line (plan decision 38, W5): a dry run that reads earlier test runs
 # (--dry-run --earlier-test-runs), then the check page drawn from that dry run (verify-build --test-runs),
 # and no correction list. Nothing is pushed. Install it, with its own ROOT/token/facility, only on the owner's say.
+# VBB_RUN_STRANGERS_ONLY=1, together with VBB_RUN_TEST=1 (and only then), makes that test line run
+# `--strangers-only --earlier-test-runs` instead: it pushes just the confirmed strangers' rows (#175), the names stay
+# on the box. That run is not a dry run, so its check page is drawn without --test-runs (verify-build takes either the
+# dry runs or the others, never both). Without VBB_RUN_TEST=1 the variable changes nothing.
 set -u
 
 CODE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,13 +23,18 @@ TOKEN_FILE="${VBB_RUN_TOKEN_FILE:-$HOME/.config/vbb_reid_server/worker.token}"
 POINT="${VBB_RUN_POINT:-/vmdata/vbb_eval/out/v015/eval_v4_refs50/point_3_temporal.json}"
 MODELS="${VBB_RUN_MODELS:-/vmdata/vbb_eval/models/buffalo_l_face.json}"
 TEST_LINE="${VBB_RUN_TEST:-0}"
+STRANGERS_ONLY="${VBB_RUN_STRANGERS_ONLY:-0}"  # 1 (with VBB_RUN_TEST=1): the test line pushes only the confirmed strangers
 REFS_REBUILD="${VBB_RUN_REFS_REBUILD:-0}"   # 1: rebuild the check page's reference pictures every night (DHW)
 REFS_FACE_MODEL="${VBB_REFS_FACE_MODEL:-}"  # the cached face model those pictures are checked with (verify-refs)
 RUN_ARGS=()
 VERIFY_ARGS=()
 if [ "$TEST_LINE" = "1" ]; then
-  RUN_ARGS=(--dry-run --earlier-test-runs)
-  VERIFY_ARGS=(--test-runs)
+  if [ "$STRANGERS_ONLY" = "1" ]; then
+    RUN_ARGS=(--strangers-only --earlier-test-runs)
+  else
+    RUN_ARGS=(--dry-run --earlier-test-runs)
+    VERIFY_ARGS=(--test-runs)
+  fi
 fi
 
 # Keep the token, the labels and customers' crops off any proxy the login shell configures.

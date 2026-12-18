@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from helpers import basis, near, write_face_cache
 from test_v020 import DAY, NOW, TOKEN, _night, _run, ms
 from vbb_reid_server.cli import build_parser, cmd_run
 from vbb_reid_server.regroup_inputs import EarlierPolicy
+from vbb_reid_server.run import Guards, guard_failures
 from vbb_reid_server.shadow import LABEL_FIELDS
 from vbb_reid_server.verify import IMAGE_PREFIX, build_night
 
@@ -256,7 +258,7 @@ NEEDS_BOX = pytest.mark.skipif(
     reason="the script needs flock and GNU timeout (the GPU box has them) and is not in every test copy")
 
 
-def _run_script(tmp_path, *args, test_line=False):
+def _run_script(tmp_path, *args, test_line=False, strangers_only=False):
     """The real script against a stub `vbb-reid-server` that records its arguments, one line per call."""
     venv, root = tmp_path / "venv", tmp_path / "root"
     (venv / "bin").mkdir(parents=True)
@@ -268,8 +270,11 @@ def _run_script(tmp_path, *args, test_line=False):
     env = {**os.environ, "VBB_RUN_VENV": str(venv), "VBB_RUN_ROOT": str(root), "STUB_LOG": str(tmp_path / "calls.txt"),
            "HOME": str(tmp_path)}
     env.pop("VBB_RUN_TEST", None)
+    env.pop("VBB_RUN_STRANGERS_ONLY", None)
     if test_line:
         env["VBB_RUN_TEST"] = "1"
+    if strangers_only:
+        env["VBB_RUN_STRANGERS_ONLY"] = "1"
     done = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
     calls = (tmp_path / "calls.txt").read_text().splitlines() if (tmp_path / "calls.txt").exists() else []
     return done, [c.split() for c in calls]
@@ -293,3 +298,310 @@ def test_the_test_line_is_a_dry_run_with_earlier_test_runs_a_dry_check_page_and_
     (tmp_path / "b").mkdir()
     done, calls = _run_script(tmp_path / "b", "--day", "2026-11-02", test_line=True)
     assert [c[0] for c in calls] == ["run"] and calls[0].count("--day") == 2  # an argument run skips the check page
+
+
+@NEEDS_BOX
+def test_the_test_line_with_strangers_only_pushes_only_strangers_and_draws_the_check_page_from_the_real_run(tmp_path):
+    done, calls = _run_script(tmp_path, test_line=True, strangers_only=True)
+    assert done.returncode == 0, done.stderr
+    assert [c[0] for c in calls] == ["run", "verify-build"]  # still no correction list
+    assert "--strangers-only" in calls[0] and "--earlier-test-runs" in calls[0] and "--dry-run" not in calls[0]
+    # the run is not a dry run, and verify-build --test-runs reads ONLY dry runs: with it the page would never be drawn
+    assert "--test-runs" not in calls[1]
+    (tmp_path / "b").mkdir()
+    done, calls = _run_script(tmp_path / "b", "--day", "2026-11-02", test_line=True, strangers_only=True)
+    assert [c[0] for c in calls] == ["run"] and calls[0].count("--day") == 2  # an argument run skips the check page
+    assert "--strangers-only" in calls[0] and "--earlier-test-runs" in calls[0]  # the same RUN_ARGS as without it
+
+
+@NEEDS_BOX
+def test_strangers_only_does_nothing_without_the_test_line(tmp_path):
+    done, calls = _run_script(tmp_path, strangers_only=True)
+    assert done.returncode == 0, done.stderr
+    assert [c[0] for c in calls] == ["run", "verify-build", "corrections"]
+    assert "--strangers-only" not in calls[0] and "--dry-run" not in calls[0] and "--earlier-test-runs" not in calls[0]
+    assert "--test-runs" not in calls[1]
+
+
+# #175: confirmed strangers in the run -----------------------------------------------------------------------------
+
+MID = "m_0123456789ab"  # a made-up stranger id
+
+
+def _stranger_row(sid, person_id=MID, score=0.91):
+    return {"sighting_id": sid, "state": "stranger", "relation": "promote", "via": "face", "confidence": score,
+            "person_id": person_id, "face_sim": score, "margin": None, "body_sim": None,
+            "evidence": {"rule": "newpeople", "join_bar": 0.5}}
+
+
+def _stranger_night(monkeypatch, rows=(), status="ok", summary=None, raises=None, seen=None):
+    """Replace ``strangers.night`` as run.py reaches it; ``seen`` collects (facility, day, keyword arguments)."""
+    import vbb_reid_server.run as runmod
+
+    def night(client, facility, day, **kw):
+        if seen is not None:
+            seen.append((facility, day, kw))
+        if raises is not None:
+            raise raises
+        return {"status": status, "rows": list(rows), "summary": {} if summary is None else summary}
+    monkeypatch.setattr(runmod.strangers, "night", night)
+
+
+def _verify_root(tmp_path):
+    root = tmp_path / "verify"
+    root.mkdir(exist_ok=True)
+    return root
+
+
+def _pushed_rows(fake):
+    return [r for path, payload in fake.calls if path == "worker/labels/push" for r in payload["rows"]]
+
+
+def _sidecars(tmp_path):
+    return sorted((tmp_path / "out").glob("newpeople_*"))
+
+
+def test_stranger_rows_follow_the_names_and_are_counted_apart(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)])
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    rows = _pushed_rows(fake)
+    assert [(r["sighting_id"], r["state"]) for r in rows] == [("q1", "known"), ("q3", "stranger"), ("q4", "stranger")]
+    counts = fake.runs[out["run_id"]]["counts"]
+    assert counts["pushed_stranger"] == 2 and counts["pushed_promote"] == 1, "a stranger row is not a promotion"
+    assert counts["labels"] == 3 and counts["accepted"] == 3
+    assert not {"withheld", "stranger_error", "stranger_dropped"} & set(counts)
+    assert fake.runs[out["run_id"]]["status"] == "done" and out["guard_failures"] == []
+
+
+def test_the_promote_share_guard_does_not_count_stranger_rows(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4"), _stranger_row("q5")])
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), guards=Guards(max_promote_share=0.4))
+    assert out["counts"]["pushed_promote"] == 1 and out["counts"]["pushed_stranger"] == 3
+    assert out["guard_failures"] == [], "1 promotion of 3 sightings is under 40 %; 4 rows would be over"
+
+
+def test_strangers_only_sends_only_the_stranger_rows_and_keeps_the_names_locally(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3")])
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), strangers_only=True)
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q3"]
+    counts = fake.runs[out["run_id"]]["counts"]
+    assert counts["withheld"] == 1 and counts["pushed_stranger"] == 1 and counts["labels"] == 1
+    assert "pushed_promote" not in counts and ("q1", out["run_id"]) not in fake.labels
+    path = next((tmp_path / "out").glob(f"labels_3_{DAY}_{out['run_id'][:8]}.csv"))
+    with path.open(newline="", encoding="utf-8") as fh:
+        local = {r["sighting_id"]: r for r in csv.DictReader(fh)}
+    assert (local["q1"]["state"], local["q1"]["relation"], local["q1"]["person_id"]) == ("known", "promote", "pA")
+    assert fake.runs[out["run_id"]]["status"] == "done"
+
+
+@pytest.mark.parametrize("status", ["ok", "no_registry"])
+def test_strangers_only_without_stranger_rows_still_registers_and_finishes(tmp_path, monkeypatch, status):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, status=status)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), strangers_only=True)
+    assert "worker/runs/register" in fake.paths() and "worker/labels/push" not in fake.paths()
+    run = fake.runs[out["run_id"]]
+    assert run["status"] == "done" and run["counts"]["labels"] == 0 and run["counts"]["withheld"] == 1
+    assert json.loads(next((tmp_path / "out").glob("run_*.json")).read_text())["dry_run"] is False
+
+
+def test_a_stranger_row_on_a_sighting_that_has_a_name_row_is_dropped_and_counted(tmp_path, monkeypatch):
+    fake = _night(tmp_path)  # q1 is named (promote); q2 is human-labeled, so it has a decided row that is never pushed
+    _stranger_night(monkeypatch, rows=[_stranger_row("q1"), _stranger_row("q2"), _stranger_row("q3")])
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    rows = _pushed_rows(fake)
+    assert [(r["sighting_id"], r["state"]) for r in rows] == [("q1", "known"), ("q3", "stranger")]
+    counts = fake.runs[out["run_id"]]["counts"]
+    assert counts["stranger_dropped"] == 2 and counts["pushed_stranger"] == 1 and counts["labels"] == 2
+
+
+def test_a_failure_in_the_stranger_step_leaves_the_names_pushed_and_is_reported(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, raises=RuntimeError("registry is damaged"))
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+    run = fake.runs[out["run_id"]]
+    assert run["status"] == "done" and run["counts"]["stranger_error"] == 1 and run["counts"]["pushed_promote"] == 1
+    assert out["guard_failures"] == ["stranger labels failed: RuntimeError"]
+    assert run["counts"]["guard_failures"] == 1
+    side = json.loads(_sidecars(tmp_path)[0].read_text())
+    assert (side["status"], side["rows"], side["summary"]) == ("error", [], {})
+
+
+def test_a_failure_writing_the_nights_stranger_file_leaves_the_names_pushed_and_sends_no_stranger_row(
+        tmp_path, monkeypatch):
+    import vbb_reid_server.run as runmod
+
+    def full_disk(path, obj):
+        raise OSError("no space left on device")
+    monkeypatch.setattr(runmod, "_write_stranger_file", full_disk)
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3")], summary={"cards": {}})
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]  # the name went out, the stranger row did not
+    run = fake.runs[out["run_id"]]
+    assert run["status"] == "done" and run["counts"]["stranger_error"] == 1 and "pushed_stranger" not in run["counts"]
+    assert out["guard_failures"] == ["stranger labels failed: OSError"] and out["strangers"] == {"status": "error"}
+
+
+def test_a_stranger_step_answer_that_is_not_what_it_should_be_leaves_the_names_pushed(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[{"state": "stranger"}])  # a row without its sighting id
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+    assert out["guard_failures"] == ["stranger labels failed: KeyError"]
+    assert fake.runs[out["run_id"]]["counts"]["stranger_error"] == 1
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_an_interrupt_in_the_stranger_step_is_not_swallowed(tmp_path, monkeypatch, stop):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, raises=stop())
+    with pytest.raises(stop):
+        _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert "worker/runs/register" not in fake.paths() and not fake.runs and not _sidecars(tmp_path)
+
+
+@pytest.mark.parametrize("reason", ["relation_mismatch", "made_up_reason"])
+def test_every_rejection_reason_is_a_guard_failure(tmp_path, reason):
+    fake = _night(tmp_path, reject={"q1": reason})
+    out = _run(tmp_path, fake)
+    assert out["guard_failures"] == [f"1 row(s) rejected as {reason}"]
+    assert fake.runs[out["run_id"]]["counts"][f"rejected_{reason}"] == 1
+
+
+def test_the_five_known_rejection_reasons_keep_their_order_and_the_others_follow_sorted():
+    rejected = Counter({"zeta": 1, "human_labeled": 2, "alpha": 4, "not_in_roster": 3, "bad_row": 5})
+    got = guard_failures({"labels": 1}, rejected, 3, Guards())
+    assert got == ["3 row(s) rejected as not_in_roster", "5 row(s) rejected as bad_row",
+                   "2 row(s) rejected as human_labeled", "4 row(s) rejected as alpha", "1 row(s) rejected as zeta"]
+
+
+def test_a_strangers_only_run_that_withheld_names_is_not_an_empty_run():
+    assert guard_failures({"labels": 0}, Counter(), 30, Guards()) == ["no labels from 30 sightings"]
+    assert guard_failures({"labels": 0, "withheld": 12}, Counter(), 30, Guards()) == []
+
+
+def test_a_dry_run_asks_the_stranger_step_not_to_write_and_sends_nothing(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    seen = []
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3")], seen=seen)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), dry_run=True, strangers_only=True, stranger_nights=3)
+    assert not fake.runs and set(fake.paths()) == {"worker/sightings/pull", "worker/references/pull"}
+    (facility, day, kw), = seen
+    assert (facility, day) == (3, DAY) and kw["write"] is False and kw["nights"] == 3 and kw["test_runs"] is False
+    assert set(kw["pulled"]) == {f"2026-10-{d}" for d in range(13, 20)}  # the earlier nights the run already pulled
+    assert kw["verify_root"] == tmp_path / "verify" and kw["runs_dir"] == tmp_path / "out"
+    assert kw["emb_root"] == tmp_path / "emb"
+    assert out["counts"]["pushed_stranger"] == 1 and out["counts"]["withheld"] == 1
+    assert len(_sidecars(tmp_path)) == 1, "the record of the night is written in a dry run too"
+
+
+def test_a_real_run_asks_the_stranger_step_to_write_and_passes_the_test_runs_option(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    seen = []
+    _stranger_night(monkeypatch, seen=seen)
+    _run(tmp_path, fake, verify_root=_verify_root(tmp_path), earlier=EarlierPolicy(test_runs=True))
+    (_, _, kw), = seen
+    assert kw["write"] is True and kw["nights"] == 7 and kw["test_runs"] is True
+
+
+def test_without_a_verify_root_the_stranger_step_is_never_called(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    seen = []
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3")], seen=seen)
+    out = _run(tmp_path, fake)
+    assert seen == [] and [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+    assert "pushed_stranger" not in out["counts"] and not _sidecars(tmp_path)
+
+
+def test_with_no_registry_the_run_sends_counts_and_writes_what_it_did_before(tmp_path, monkeypatch):
+    base_fake = _night(tmp_path)
+    base = _run(tmp_path, base_fake)
+    fake = _night(tmp_path)
+    seen = []
+    _stranger_night(monkeypatch, status="no_registry", seen=seen)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert len(seen) == 1, "the stub was reached, so this compares a real no_registry answer with the old run"
+    assert _pushed_rows(fake) == _pushed_rows(base_fake)
+    assert fake.runs[out["run_id"]]["counts"] == base_fake.runs[base["run_id"]]["counts"]
+    assert set(out) == set(base) and out["counts"] == base["counts"] and out["guard_failures"] == base["guard_failures"]
+
+    def written(run_id):
+        return sorted(p.name.replace(run_id[:8], "RID") for p in (tmp_path / "out").iterdir() if run_id[:8] in p.name)
+    assert written(out["run_id"]) == written(base["run_id"]) and not _sidecars(tmp_path)
+
+
+def test_the_sidecar_file_holds_the_nights_stranger_rows_and_summary_and_is_written_atomically(tmp_path, monkeypatch):
+    import vbb_reid_server.run as runmod
+    summary = {"join_bar": 0.5, "nights": [{"day": DAY, "status": "used"}],
+               "strangers": [{"id_tail": "89ab", "rows": 2, "window": 5, "clashes": 0}], "retired": []}
+    replaced = []
+    real_replace = os.replace
+
+    def spy(a, b):
+        replaced.append((Path(a).name, Path(b).name))
+        real_replace(a, b)
+    monkeypatch.setattr(runmod.os, "replace", spy)
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)], summary=summary)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    name = f"newpeople_3_{DAY}_{out['run_id'][:8]}.json"
+    assert [p.name for p in _sidecars(tmp_path)] == [name], "no temporary file is left"
+    assert (name + ".tmp", name) in replaced
+    assert json.loads((tmp_path / "out" / name).read_text()) == {
+        "run_id": out["run_id"], "day": DAY, "status": "ok", "summary": summary,
+        "rows": [{"sighting_id": "q3", "person_id": MID, "score": 0.91},
+                 {"sighting_id": "q4", "person_id": MID, "score": 0.8}]}
+    assert out["strangers"] == {"status": "ok", **summary}
+
+
+def test_the_report_prints_the_card_counts_from_the_file_the_run_wrote(tmp_path, monkeypatch):
+    """The run writes the night's file and ``strangers.report`` reads it: two modules, one shape."""
+    from vbb_reid_server import strangers
+    cards = {"45": {"classes_before": 3, "loose_before": 1, "classes_after": 2, "loose_after": 0, "machine_cards": 1,
+                    "from_uncertain": 4}}
+    summary = {"join_bar": 0.5, "nights": [{"day": DAY, "status": "used"}],
+               "strangers": [{"id_tail": MID[-4:], "rows": 2, "window": 5, "clashes": 0}], "retired": [], "cards": cards}
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, rows=[_stranger_row("q3"), _stranger_row("q4", score=0.8)], summary=summary)
+    _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert strangers.report(tmp_path / "out", "3", [DAY]) == [
+        f"{DAY}: ok, 2 row(s)", f"  stranger ..{MID[-4:]}: 2 row(s)",
+        "  camera 45: classes 3 -> 2, loose 1 -> 0, 1 machine card(s), 4 from uncertain"]
+
+
+@pytest.mark.parametrize("status", ["other_facility", "no_active", "other_model"])
+def test_the_sidecar_is_written_for_every_status_but_no_registry(tmp_path, monkeypatch, status):
+    fake = _night(tmp_path)
+    _stranger_night(monkeypatch, status=status)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    side = json.loads(_sidecars(tmp_path)[0].read_text())
+    assert (side["status"], side["rows"], side["summary"]) == (status, [], {})
+    assert out["strangers"] == {"status": status} and "pushed_stranger" not in out["counts"]
+
+
+def test_the_parser_knows_the_stranger_options():
+    p = build_parser()
+    base = ["run", "--backend", "b", "--token-file", "t", "--facility", "3", "--point", "p", "--emb", "e",
+            "--cdn-cache", "c", "--out", "o"]
+    a = p.parse_args(base)
+    assert (a.strangers_only, a.stranger_nights) == (False, 7)
+    a = p.parse_args(base + ["--strangers-only", "--stranger-nights", "3"])
+    assert (a.strangers_only, a.stranger_nights) == (True, 3)
+    assert p.parse_args(base + ["--stranger-nights", "1"]).stranger_nights == 1
+    for bad in ("0", "-2", "x"):
+        with pytest.raises(SystemExit):
+            p.parse_args(base + ["--stranger-nights", bad])
+
+
+def test_the_run_command_passes_the_stranger_options_on(tmp_path, monkeypatch):
+    import vbb_reid_server.run as runmod
+    seen = []
+    monkeypatch.setattr(runmod, "run_night", lambda client, facility, day, **k: seen.append(k) or {})
+    cmd_run(_run_args(tmp_path))  # a namespace without the options: the defaults
+    cmd_run(_run_args(tmp_path, strangers_only=True, stranger_nights=3))
+    assert [(k["strangers_only"], k["stranger_nights"]) for k in seen] == [(False, 7), (True, 3)]

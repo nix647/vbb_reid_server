@@ -12,6 +12,8 @@
   inspect            every measure, reference status and face score of given sightings
   doctor             check GPU, ONNX Runtime providers, torch, and (optionally) load a model set
   run                production run for facility-days against the backend's /worker API (Phase B)
+  newpeople-confirm  fix an id for each new person a reviewer confirmed on the /new page (#175; by hand)
+  newpeople-report   what the nightly run gave the confirmed strangers over the last nights (counts only)
 """
 
 from __future__ import annotations
@@ -256,6 +258,16 @@ def _run_days(args) -> list[str]:
     return [date.fromisoformat(args.day).isoformat()]
 
 
+def _at_least_one(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def _read_token(path: str) -> str:
     try:
         return Path(path).read_text(encoding="utf-8").strip()
@@ -298,7 +310,9 @@ def cmd_run(args) -> None:
                       tz_name=args.tz, dry_run=args.dry_run, guards=Guards(max_promote_share=args.max_promote_share),
                       keep_crops=args.keep_crops, vet=_vet(args), verify_root=getattr(args, "verify_root", None),
                       earlier=EarlierPolicy(nights=getattr(args, "earlier_nights", 7),
-                                            test_runs=getattr(args, "earlier_test_runs", False)))
+                                            test_runs=getattr(args, "earlier_test_runs", False)),
+                      strangers_only=getattr(args, "strangers_only", False),
+                      stranger_nights=getattr(args, "stranger_nights", 7))
         except Exception as e:  # one bad day must not stop the rest of a range; never echo the token
             print(f"[run] {args.facility} {day}: FAILED: {client.redact(f'{e.__class__.__name__}: {e}')}",
                   file=sys.stderr)
@@ -587,6 +601,35 @@ def cmd_newpeople_build(args) -> None:
           f"[newpeople-build] written to {out}")
 
 
+def cmd_newpeople_confirm(args) -> None:
+    from . import strangers
+    try:
+        rep = strangers.confirm(Path(args.verify_root), facility=str(args.facility), runs_dir=Path(args.runs),
+                                emb_root=Path(args.emb), test_runs=args.test_runs, dry_run=args.dry_run)
+    except ValueError as e:
+        raise SystemExit(f"[newpeople-confirm] FAILED, nothing written: {e}") from None
+    for p in rep["people"]:  # ids are shown as their last 4 characters
+        print(f"[newpeople-confirm] ...{p['id_tail']} ({p['what']}): group(s) {', '.join(str(g) for g in p['groups'])}: "
+              f"{p['seeds']} picture(s), {p['left_out']} left out")
+    for x in rep["skipped"]:
+        print(f"[newpeople-confirm] skipped group(s) {', '.join(str(g) for g in x['groups'])}: {x['why']}")
+    for t in rep["withdrawn"]:
+        print(f"[newpeople-confirm] withdrawn ...{t}")
+    print(f"[newpeople-confirm] build {rep['built_at']}: {len(rep['people'])} person(s), {len(rep['skipped'])} skipped, "
+          f"{len(rep['withdrawn'])} withdrawn; "
+          + ("written" if rep["written"] else "nothing written" + (" (dry run)" if args.dry_run else "")))
+
+
+def cmd_newpeople_report(args) -> None:
+    from datetime import date, timedelta
+
+    from . import strangers
+    last = date.fromisoformat(_run_days(args)[-1])
+    days = [(last - timedelta(days=k)).isoformat() for k in range(args.days - 1, -1, -1)]
+    for line in strangers.report(Path(args.runs), str(args.facility), days):
+        print(f"[newpeople-report] {line}")
+
+
 def cmd_quality_report(args) -> None:
     from .quality_report import report
     ex = load_export(args.export, args.aliases)
@@ -786,7 +829,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-label-check", dest="label_check", action="store_const", const=None,
                     help="learn from every renamed picture, as before 0.2.4 (the comparison arm of a replay)")
     sp.add_argument("--verify-root", help="check page root: refs.json and each finished night's answers settle the "
-                                          "pictures they cover")
+                                          "pictures they cover; its newpeople/strangers.json (newpeople-confirm) turns "
+                                          "on the confirmed strangers' labels")
+    sp.add_argument("--strangers-only", action="store_true",
+                    help="push only the confirmed strangers' rows; the names are still decided and written to the local "
+                         "files but stay on this box (a dry run still pushes nothing)")
+    sp.add_argument("--stranger-nights", type=_at_least_one, default=7,
+                    help="how many nights up to --day the strangers' labels read (default 7, at least 1)")
     sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("adjudicate-sample")
@@ -967,6 +1016,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--test-runs", action="store_true",
                     help="read dry runs as the nights' runs (DHW's test line, where every run is a dry run)")
     sp.set_defaults(fn=cmd_newpeople_build)
+
+    sp = sub.add_parser("newpeople-confirm", help="fix an id for each new person a reviewer confirmed on the /new page "
+                                                  "(#175): writes <verify root>/newpeople/strangers.json; by hand")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--emb", required=True, help="embedding cache root")
+    sp.add_argument("--runs", required=True, help="the nightly run's --out folder (run and label files)")
+    sp.add_argument("--verify-root", required=True,
+                    help="verification root; reads <root>/newpeople/preview.json and marks.json")
+    sp.add_argument("--test-runs", action="store_true",
+                    help="read dry runs as the nights' runs (DHW's test line, where every run is a dry run)")
+    sp.add_argument("--dry-run", action="store_true", help="work it out and print it, write nothing")
+    sp.set_defaults(fn=cmd_newpeople_confirm)
+
+    sp = sub.add_parser("newpeople-report", help="what the nightly run gave the confirmed strangers over the last nights "
+                                                 "(#175): counts only")
+    sp.add_argument("--runs", required=True, help="the nightly run's --out folder")
+    sp.add_argument("--facility", required=True)
+    sp.add_argument("--day", default="auto", help="the last night: auto (yesterday, facility time) or YYYY-MM-DD (a range "
+                                                  "A..B gives its last day)")
+    sp.add_argument("--tz", default="Asia/Shanghai", help="the facility's time zone")
+    sp.add_argument("--days", type=_at_least_one, default=7, help="how many nights ending at --day (default 7)")
+    sp.set_defaults(fn=cmd_newpeople_report)
 
     sp = sub.add_parser("doctor")
     sp.add_argument("--models", help="model config JSON to load as a test")

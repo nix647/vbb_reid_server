@@ -351,6 +351,116 @@ def test_a_clear_unlisted_person_comes_out_of_the_real_discover_as_one_group_and
     assert preview["bars"]["pair"] is not None and preview["bars"]["join"] is not None
 
 
+# ------------------------------------------------------------------------------------------ the shared loader --
+def _fields(faces):
+    """What identifies a face, without comparing the vector arrays."""
+    return [(f.sid, f.day, f.listed, f.named, f.human, f.confirmed, f.human_person, f.did, f.track, f.ts) for f in faces]
+
+
+def _two_nights(w):
+    """Nights 12-13 and 12-14, each with a run, a labels file and two faces; -> the sightings of each night."""
+    rows = {}
+    for d, tag in (("2026-12-13", "A"), (DAY, "B")):
+        w.run(d)
+        w.faces(d, {f"sid{tag}1": _vec(0), f"sid{tag}2": _vec(1)})
+        rows[d] = [_row(f"sid{tag}1", track=3, ts=1_800_000_000_111), _row(f"sid{tag}2")]
+    return rows
+
+
+def _window(w, client, **kw):
+    kw.setdefault("log", lambda line: None)
+    return npp.window_faces(client, FAC, kw.pop("day", DAY), nights=kw.pop("nights", 1), runs_dir=w.runs, emb_root=w.emb, **kw)
+
+
+def test_window_faces_does_not_pull_a_night_the_caller_gave_and_gives_the_same_faces_as_when_it_pulls_it(w):
+    rows = _two_nights(w)
+    own = FakeClient(rows)
+    first = _window(w, own, nights=2)
+    assert own.pulled == ["2026-12-13", DAY] and len(first["faces"]) == 4
+    given = FakeClient({DAY: rows[DAY]})
+    second = _window(w, given, nights=2, pulled={"2026-12-13": rows["2026-12-13"]})
+    assert given.pulled == [DAY]  # the night given as a list is not pulled again
+    assert _fields(second["faces"]) == _fields(first["faces"])
+    assert (second["info"], second["models"], second["failed"], second["days_of"]) == (
+        first["info"], first["models"], first["failed"], first["days_of"])
+    assert len(given.since) == 1  # the references are never in `pulled`: they are pulled as ever
+
+
+def test_window_faces_pulls_every_night_the_caller_gave_none_or_nothing_for_and_none_when_all_are_given(w):
+    rows = _two_nights(w)
+    again = FakeClient(rows)
+    _window(w, again, nights=2, pulled={"2026-12-13": None})  # None = not pulled by the caller
+    assert again.pulled == ["2026-12-13", DAY]
+    everything = FakeClient()
+    got = _window(w, everything, nights=2, pulled=dict(rows))
+    assert everything.pulled == [] and len(everything.since) == 1 and len(got["faces"]) == 4
+
+
+def test_window_faces_with_a_night_given_by_the_caller_still_reads_the_label_file_and_the_face_cache_of_that_night(w):
+    rows = _two_nights(w)
+    (w.runs / f"labels_{FAC}_{DAY}_r1.csv").unlink()
+    got = _window(w, FakeClient(), nights=1, pulled={DAY: rows[DAY]})
+    assert got["failed"] == {DAY: "no_labels"} and got["faces"] == []
+
+
+def test_a_human_label_nobody_looked_at_gives_human_person_while_confirmed_stays_none(w):
+    w.run(DAY)
+    sids = ("sidA", "sidB", "sidC", "sidD")
+    w.faces(DAY, {s: _vec(0) for s in sids})
+    roster = [{"person_id": "pOld", "merged_into": "pNew"}, {"person_id": "pNew"}]
+    refs = [{"sighting_id": "sidA", "person_id": "pOld", "reviewed": False},
+            {"sighting_id": "sidB", "person_id": "pB", "reviewed": True},
+            {"sighting_id": "sidC"}, "not a row", {"person_id": "pZ", "reviewed": True}]  # nobody named / not a label
+    got = {f.sid: f for f in _window(w, FakeClient({DAY: [_row(s) for s in sids]}, refs, roster))["faces"]}
+    assert (got["sidA"].human_person, got["sidA"].confirmed) == ("pNew", None)  # folded through the merge, nobody looked
+    assert (got["sidB"].human_person, got["sidB"].confirmed) == ("pB", "pB")  # a person looked: both
+    assert (got["sidC"].human_person, got["sidC"].confirmed) == (None, None)
+    assert (got["sidD"].human_person, got["sidD"].confirmed) == (None, None)
+
+
+def test_info_gives_each_pictures_board_state_card_camera_label_row_and_human_overlay(w):
+    w.run(DAY, [["sidK", "known", "pA", "face"], ["sidL", "uncertain", "", "face"], ["sidX", "stranger", "", "face"]])
+    sids = ("sidK", "sidL", "sidS", "sidW", "sidH", "sidE", "sidX")
+    w.faces(DAY, {s: _vec(0) for s in sids})
+    rows = [{**_row("sidK"), "board_state": "known"}, _row("sidL", did="46"),
+            {**_row("sidS"), "board_state": "stranger", "provisional_person_id": "provA"},
+            {**_row("sidW"), "board_state": "weird"}, _row("sidH", human=1),
+            {**_row("sidE"), "board_state": "stranger", "provisional_person_id": ""},
+            {**_row("sidX"), "board_state": "stranger", "provisional_person_id": 5},
+            {**_row("sidN"), "board_state": "stranger", "provisional_person_id": "provN"}]  # no usable face
+
+    def meta(state, prov, did, labelled, human):
+        return {"board_state": state, "provisional": prov, "did": did, "labelled": labelled, "human": human, "day": DAY}
+
+    got = _window(w, FakeClient({DAY: rows}))
+    assert got["info"] == {
+        "sidK": meta("known", None, "45", True, False),  # a 'known' row of the labels file
+        "sidL": meta("uncertain", None, "46", True, False),  # no board_state: uncertain; a flag row of the labels file
+        "sidS": meta("stranger", "provA", "45", False, False),
+        "sidW": meta("uncertain", None, "45", False, False),  # a state this version does not know
+        "sidH": meta("uncertain", None, "45", False, True),
+        "sidE": meta("stranger", None, "45", False, False),  # an empty card is no card
+        "sidX": meta("stranger", None, "45", True, False),  # a card that is not text is no card; the labels file has a row
+        "sidN": meta("stranger", "provN", "45", False, False)}  # a picture without a usable face is listed here only
+    assert set(got["days_of"]) == set(got["urls"]) == {f.sid for f in got["faces"]} == set(sids)
+    assert set(got["days_of"].values()) == {DAY}
+
+
+def test_models_hold_each_nights_face_model_and_a_night_without_a_run_has_none(w):
+    w.run(DAY, model="other-model")  # a record naming a model that has no face cache here: no faces, but the model is known
+    got = _window(w, FakeClient(), nights=2)
+    assert got["days"] == ["2026-12-13", DAY] and got["models"] == {DAY: "other-model"}
+    assert got["failed"] == {"2026-12-13": "no_run", DAY: "no_faces"}
+
+
+def test_window_faces_refuses_a_night_count_that_is_not_a_whole_number_before_any_call(w):
+    client = FakeClient()
+    for bad in (0, -1, True, 2.0, "3"):
+        with pytest.raises(ValueError):
+            _window(w, client, nights=bad)
+    assert client.since == [] and client.pulled == []
+
+
 # --------------------------------------------------------------------------------------------- the file --
 def _pv(built_at, tag):
     return {"built_at": built_at, "groups": [], "tag": tag}

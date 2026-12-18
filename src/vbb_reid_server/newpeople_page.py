@@ -2,11 +2,14 @@
 
 The nightly labeler names a picture only when it clearly fits a listed person, and most pictures stay unnamed.
 ``newpeople.discover`` groups the clear unnamed faces that look like no listed person; this module only shows those
-groups to a reviewer. Nothing here runs nightly, changes a label or is sent to the backend.
+groups to a reviewer. The preview changes no label and is not sent to the backend; the nightly step for people a
+reviewer confirmed is ``strangers.py``, which reads its window through ``window_faces`` below.
 
-- ``build_preview`` (``newpeople-build``, by hand): reads the last ``nights`` nights of one facility (run records, label
-  files, the face cache, the backend's sightings and references), runs ``discover`` and returns the preview as plain JSON
-  types. ``write_preview`` puts it in ``<verify root>/newpeople/preview.json``; an earlier preview and its answers are moved
+- ``window_faces``: reads the last ``nights`` nights of one facility (run records, label files, the face cache, the
+  backend's sightings and references) into ``Face`` rows; the preview and the nightly confirmed-strangers step
+  (``strangers.py``) both read a window through it.
+- ``build_preview`` (``newpeople-build``, by hand): reads that window, runs ``discover`` and returns the preview as
+  plain JSON types. ``write_preview`` puts it in ``<verify root>/newpeople/preview.json``; an earlier preview and its answers are moved
   aside under the old ``built_at`` first, so an answer never points at other groups.
 - ``NewPeople`` and the routes: what ``verify-serve`` serves under ``/new``. The reviewer's browser receives only counts,
   dates and each picture's place in its group: never a sighting id or a link. Pictures come through ``/new/img/<g>/<j>``
@@ -29,6 +32,7 @@ from pathlib import Path
 
 from . import verify
 from .api import BackendError, day_start_ms
+from .data import BOARD_STATES
 from .embed import StaleCache, load_face
 from .newpeople import Face, Params, Result, discover
 from .pipeline import RefPolicy
@@ -66,40 +70,66 @@ def _policy(rec: dict) -> RefPolicy:
     return RefPolicy(**{k: v for k, v in given.items() if k in known})
 
 
-def _one_night(client, facility: str, d: str, *, runs_dir, emb_root, test_runs: bool, fold, confirmed: dict,
-               urls: dict, days_of: dict) -> tuple[str | None, list[Face]]:
-    """-> (None, the night's faces), or (why the night gives no faces, [])."""
+def _night_inputs(facility: str, d: str, *, runs_dir, emb_root, test_runs: bool) -> tuple:
+    """What one night's files give: (None, run record, label rows, usable faces), or (why the night gives no faces, the
+    record or None, the label rows or None, {}). ``strangers.confirm`` reads the seeds' vectors through this too."""
     found = night_run(runs_dir, facility, d, namers=("regroup",), test_runs=test_runs)
     if found is None:
-        return "no_run", []
+        return "no_run", None, None, {}
     rec, labels = found
     rows = _label_rows(labels)
     if rows is None:
-        return "no_labels", []
-    named: dict[str, tuple[str, str]] = {}  # sid -> (the person it was named, how)
-    for row in rows:
-        sid, pid = (row.get("sighting_id") or "").strip(), (row.get("person_id") or "").strip()
-        if row.get("state") == "known" and sid and pid:
-            named[sid] = (fold(pid), (row.get("via") or "").strip())
+        return "no_labels", rec, None, {}
     model = rec.get("face_model_id")
     if not isinstance(model, str) or not model:
-        return "no_faces", []
+        return "no_faces", rec, rows, {}
     try:
         table = load_face(Path(emb_root), model, facility, d)
         usable = usable_faces(table, _policy(rec), VetPolicy()) if len(table) else {}
     except (FileNotFoundError, OSError, KeyError, ValueError, TypeError, StaleCache):
-        return "no_faces", []
+        return "no_faces", rec, rows, {}
     if not usable:
-        return "no_faces", []
-    try:
-        pulled = client.pull_sightings(int(facility), d)[0]
-    except (BackendError, OSError, ValueError):
-        return "no_pull", []
+        return "no_faces", rec, rows, {}
+    return None, rec, rows, usable
+
+
+def _one_night(client, facility: str, d: str, *, runs_dir, emb_root, test_runs: bool, fold, confirmed: dict,
+               human_person: dict, urls: dict, days_of: dict, info: dict, models: dict,
+               pulled: dict | None) -> tuple[str | None, list[Face]]:
+    """-> (None, the night's faces), or (why the night gives no faces, [])."""
+    why, rec, rows, usable = _night_inputs(facility, d, runs_dir=runs_dir, emb_root=emb_root, test_runs=test_runs)
+    if rec is not None and isinstance(rec.get("face_model_id"), str) and rec["face_model_id"]:
+        models[d] = rec["face_model_id"]
+    if why:
+        return why, []
+    named: dict[str, tuple[str, str]] = {}  # sid -> (the person it was named, how)
+    labelled: set[str] = set()  # every picture the night's labels file has a row for, whatever the row says
+    for row in rows:
+        sid, pid = (row.get("sighting_id") or "").strip(), (row.get("person_id") or "").strip()
+        if sid:
+            labelled.add(sid)
+        if row.get("state") == "known" and sid and pid:
+            named[sid] = (fold(pid), (row.get("via") or "").strip())
+    given = (pulled or {}).get(d)
+    if isinstance(given, list):  # the caller pulled this night already
+        pulled_rows = given
+    else:
+        try:
+            pulled_rows = client.pull_sightings(int(facility), d)[0]
+        except (BackendError, OSError, ValueError):
+            return "no_pull", []
     faces: list[Face] = []
-    for row in pulled:
+    for row in pulled_rows:
         if not isinstance(row, dict) or row.get("sighting_id") is None:
             continue
         sid = str(row["sighting_id"])
+        if sid not in info:  # every pulled picture, with or without a usable face: the card counts need them all
+            state = row.get("board_state") or "uncertain"
+            prov = row.get("provisional_person_id")
+            info[sid] = {"board_state": state if state in BOARD_STATES else "uncertain",
+                         "provisional": prov if isinstance(prov, str) and prov else None,
+                         "did": str(row.get("did") or ""), "labelled": sid in labelled,
+                         "human": bool(row.get("human_labeled")), "day": d}
         if sid not in usable or sid in days_of:  # no usable face, or a picture seen on an earlier night already
             continue
         try:
@@ -113,17 +143,24 @@ def _one_night(client, facility: str, d: str, *, runs_dir, emb_root, test_runs: 
                           listed=name[0] if name and name[1] == "face" else None, named=name is not None,
                           human=bool(row.get("human_labeled")), confirmed=confirmed.get(sid),
                           did=str(row.get("did") or ""),
-                          track=track if isinstance(track, int) and not isinstance(track, bool) else None, ts=ts))
+                          track=track if isinstance(track, int) and not isinstance(track, bool) else None, ts=ts,
+                          human_person=human_person.get(sid)))
         urls[sid] = row.get("image_url")
         days_of[sid] = d
     return None, faces
 
 
-def build_preview(client, facility: str, day: str, *, nights: int, runs_dir, emb_root, tz_name: str = "Asia/Shanghai",
-                  test_runs: bool = False, params: Params = Params(), now=time.time, log=print) -> dict:
-    """The preview of the ``nights`` calendar days ending at ``day``, oldest first (see the module's docstring).
-    Raises when the backend's references cannot be read (``BackendError``): without the roster merged ids cannot be
-    folded. A night that fails a step is reported with its status and gives no faces. ``log`` gets counts only."""
+def window_faces(client, facility: str, day: str, *, nights: int, runs_dir, emb_root, tz_name: str = "Asia/Shanghai",
+                 test_runs: bool = False, pulled: dict | None = None, log=print) -> dict:
+    """The faces of the ``nights`` calendar days ending at ``day``, oldest first, and what the callers need to know
+    about them: ``{"days", "faces", "failed": {day: why}, "urls": {sid: link}, "days_of": {sid: day}, "info": {sid:
+    {"board_state", "provisional", "did", "labelled", "human", "day"}}, "models": {day: the face model of that night's
+    run record}}``. ``info`` covers EVERY pulled picture of a night that could be read (with or without a usable face);
+    ``faces``, ``urls`` and ``days_of`` only those with one. ``pulled`` is ``{day: sightings}`` the caller pulled already (a day given as a list is not pulled
+    again). ``Face.human_person`` is the person any human ``known`` label names (looked at or not), ``Face.confirmed``
+    only those somebody looked at. Raises when the backend's references cannot be read (``BackendError``): without the
+    roster merged ids cannot be folded. A night that fails a step is reported in ``failed`` and gives no faces. ``log``
+    gets counts only."""
     facility = str(facility)
     if type(nights) is not int or nights < 1:
         raise ValueError("nights must be a whole number, at least 1")
@@ -139,17 +176,35 @@ def build_preview(client, facility: str, day: str, *, nights: int, runs_dir, emb
     confirmed = {str(r["sighting_id"]): fold(str(r["person_id"])) for r in refs
                  if isinstance(r, dict) and r.get("reviewed") and r.get("sighting_id") is not None
                  and r.get("person_id") is not None}
+    human_person = {str(r["sighting_id"]): fold(str(r["person_id"])) for r in refs
+                    if isinstance(r, dict) and r.get("sighting_id") is not None and r.get("person_id") is not None}
     faces: list[Face] = []
     failed: dict[str, str] = {}
     urls: dict[str, object] = {}
     days_of: dict[str, str] = {}
+    info: dict[str, dict] = {}
+    models: dict[str, str] = {}
     for d in days:
         why, got = _one_night(client, facility, d, runs_dir=runs_dir, emb_root=emb_root, test_runs=test_runs,
-                              fold=fold, confirmed=confirmed, urls=urls, days_of=days_of)
+                              fold=fold, confirmed=confirmed, human_person=human_person, urls=urls, days_of=days_of,
+                              info=info, models=models, pulled=pulled)
         if why:
             failed[d] = why
         faces.extend(got)
         log(f"[newpeople] {d}: {why or 'read'}, {len(got)} face(s)")
+    return {"days": days, "faces": faces, "failed": failed, "urls": urls, "days_of": days_of, "info": info,
+            "models": models}
+
+
+def build_preview(client, facility: str, day: str, *, nights: int, runs_dir, emb_root, tz_name: str = "Asia/Shanghai",
+                  test_runs: bool = False, params: Params = Params(), now=time.time, log=print) -> dict:
+    """The preview of the ``nights`` calendar days ending at ``day``, oldest first (see the module's docstring).
+    Raises when the backend's references cannot be read (``BackendError``): without the roster merged ids cannot be
+    folded. A night that fails a step is reported with its status and gives no faces. ``log`` gets counts only."""
+    facility = str(facility)
+    win = window_faces(client, facility, day, nights=nights, runs_dir=runs_dir, emb_root=emb_root, tz_name=tz_name,
+                       test_runs=test_runs, log=log)
+    days, faces, failed, urls, days_of = win["days"], win["faces"], win["failed"], win["urls"], win["days_of"]
     result: Result = discover(faces, params)
 
     seen = {n.day: n for n in result.nights}

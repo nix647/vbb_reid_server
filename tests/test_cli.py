@@ -5,7 +5,7 @@ import json
 import pytest
 from helpers import FACE_ID
 from test_data_eval import build
-from vbb_reid_server.cli import main
+from vbb_reid_server.cli import build_parser, main
 from vbb_reid_server.embed import _dir
 
 
@@ -89,3 +89,83 @@ def test_targeted_adjudication_sample_by_machine_name_and_norm(tmp_path):
           "--norm-below", "15", "--emb", str(emb), "--face-model", FACE_ID, "--out", str(out)])
     assert list(csv_.DictReader(out.open())) == []  # the helper's faces all have norm 20
 
+
+
+# #175: the confirmed strangers' commands ------------------------------------------------------------------------------
+
+
+def _confirm_report(**kw):
+    """What strangers.confirm answers (counts and id tails only), with made-up tails."""
+    return {"built_at": 1700000000, "written": True, "withdrawn": ["f00d"],
+            "people": [{"id_tail": "89ab", "groups": [1, 7], "seeds": 5, "left_out": 1, "what": "new"},
+                       {"id_tail": "cdef", "groups": [3], "seeds": 4, "left_out": 0, "what": "kept"}],
+            "skipped": [{"groups": [5], "why": "not_one_person"}], **kw}
+
+
+def test_newpeople_confirm_passes_its_options_and_prints_counts_and_id_tails(tmp_path, monkeypatch, capsys):
+    import vbb_reid_server.strangers as sm
+    seen = []
+    monkeypatch.setattr(sm, "confirm", lambda root, **kw: seen.append((root, kw)) or _confirm_report())
+    main(["newpeople-confirm", "--verify-root", str(tmp_path / "v"), "--runs", str(tmp_path / "r"), "--emb",
+          str(tmp_path / "e"), "--facility", "3"])
+    (root, kw), = seen
+    assert root == tmp_path / "v" and kw == {"facility": "3", "runs_dir": tmp_path / "r", "emb_root": tmp_path / "e",
+                                             "test_runs": False, "dry_run": False}
+    out = capsys.readouterr().out
+    lines = [x for x in out.splitlines() if x]
+    assert lines and all(x.startswith("[newpeople-confirm]") for x in lines)
+    assert "...89ab (new): group(s) 1, 7: 5 picture(s), 1 left out" in out and "...cdef (kept)" in out
+    assert "skipped group(s) 5: not_one_person" in out and "withdrawn ...f00d" in out
+    assert "2 person(s), 1 skipped, 1 withdrawn; written" in out
+
+
+def test_newpeople_confirm_dry_run_and_test_runs_are_passed_on_and_say_nothing_was_written(tmp_path, monkeypatch, capsys):
+    import vbb_reid_server.strangers as sm
+    seen = []
+    monkeypatch.setattr(sm, "confirm", lambda root, **kw: seen.append(kw) or _confirm_report(written=False))
+    main(["newpeople-confirm", "--verify-root", str(tmp_path), "--runs", str(tmp_path), "--emb", str(tmp_path),
+          "--facility", "3", "--dry-run", "--test-runs"])
+    assert seen[0]["dry_run"] is True and seen[0]["test_runs"] is True
+    assert "nothing written (dry run)" in capsys.readouterr().out
+
+
+def test_newpeople_confirm_a_value_error_is_a_one_line_exit_not_a_traceback(tmp_path, monkeypatch):
+    import vbb_reid_server.strangers as sm
+
+    def refuse(root, **kw):
+        raise ValueError("strangers.json is damaged")
+    monkeypatch.setattr(sm, "confirm", refuse)
+    with pytest.raises(SystemExit) as e:
+        main(["newpeople-confirm", "--verify-root", str(tmp_path), "--runs", str(tmp_path), "--emb", str(tmp_path),
+              "--facility", "3"])
+    assert isinstance(e.value.code, str) and e.value.code.startswith("[newpeople-confirm]")
+    assert "strangers.json is damaged" in e.value.code and "\n" not in e.value.code  # a message makes exit code 1
+
+
+def test_newpeople_report_prints_the_reports_lines_for_the_days_ending_at_the_day(tmp_path, monkeypatch, capsys):
+    import vbb_reid_server.strangers as sm
+    seen = []
+    monkeypatch.setattr(sm, "report", lambda runs, facility, days: seen.append((runs, facility, days)) or ["a", "b"])
+    main(["newpeople-report", "--runs", str(tmp_path), "--facility", "3", "--day", "2026-12-10", "--days", "3"])
+    assert seen == [(tmp_path, "3", ["2026-12-08", "2026-12-09", "2026-12-10"])]
+    assert capsys.readouterr().out.splitlines() == ["[newpeople-report] a", "[newpeople-report] b"]
+    main(["newpeople-report", "--runs", str(tmp_path), "--facility", "3", "--day", "2026-12-01..2026-12-10"])
+    runs, facility, days = seen[1]
+    assert len(days) == 7 and days[-1] == "2026-12-10" and days[0] == "2026-12-04" and days == sorted(days)
+    main(["newpeople-report", "--runs", str(tmp_path), "--facility", "3", "--days", "2"])  # --day auto
+    assert len(seen[2][2]) == 2 and seen[2][2][0] < seen[2][2][1]
+
+
+def test_the_parser_knows_the_stranger_commands_and_refuses_fewer_than_one_day_or_night(tmp_path):
+    p = build_parser()
+    a = p.parse_args(["newpeople-confirm", "--verify-root", "v", "--runs", "r", "--emb", "e", "--facility", "3"])
+    assert (a.test_runs, a.dry_run) == (False, False)
+    a = p.parse_args(["newpeople-report", "--runs", "r", "--facility", "3"])
+    assert (a.day, a.days) == ("auto", 7)
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit):
+            p.parse_args(["newpeople-report", "--runs", "r", "--facility", "3", "--days", bad])
+    for missing in (["--runs", "r", "--emb", "e", "--facility", "3"],
+                    ["--verify-root", "v", "--emb", "e", "--facility", "3"]):
+        with pytest.raises(SystemExit):
+            p.parse_args(["newpeople-confirm", *missing])

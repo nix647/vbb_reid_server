@@ -24,6 +24,10 @@ Rules this module owns:
   answers under ``verify_root`` settle the pictures they cover. ``vet`` supplies the clear-face rule.
 - The run record carries ``"namer": "regroup"`` and a ``"regroup"`` summary; the earlier nights are read back from
   such records (``regroup_inputs``).
+- Confirmed strangers (#175): when ``verify_root`` holds a stranger registry, ``strangers.night`` adds rows that give
+  pictures the names left alone a confirmed new person's fixed id (state ``stranger``). ``strangers_only`` sends only
+  those rows (the names are still decided and written locally); a failure there never fails the run or costs the names.
+  Each night with a registry leaves ``newpeople_<facility>_<day>_<run>.json`` beside the labels file for the report.
 - Embedding: only what the cache lacks, face only for references (their body vectors are never read),
   never days after the probe day.
 - Crops downloaded for the run are deleted when it ends, and leftovers older than a day (from a run
@@ -33,7 +37,9 @@ Rules this module owns:
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import socket
 import time
 import uuid
@@ -42,7 +48,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import __version__
+from . import __version__, strangers
 from .api import PAGE, BackendClient, BackendError, export_from_backend
 from .decide import MachineLabel, Thresholds
 from .pipeline import RefPolicy, Refs, Workspace
@@ -103,7 +109,9 @@ def guard_failures(counts: dict[str, int], rejected: Counter, n_sightings: int, 
                    thin_people: dict[str, int] | None = None, min_refs: int = 0,
                    crop_stats: dict[str, int] | None = None) -> list[str]:
     out = []
-    for reason in ("not_in_roster", "not_in_run_scope", "bad_row", "run_not_running", "human_labeled"):
+    known = ("not_in_roster", "not_in_run_scope", "bad_row", "run_not_running", "human_labeled")
+    others = sorted(r for r in rejected if r not in known)  # any other reason the backend gives counts too
+    for reason in (*known, *others):
         if rejected.get(reason):
             out.append(f"{rejected[reason]} row(s) rejected as {reason}")
     if guards.max_promote_share is not None and n_sightings:
@@ -118,9 +126,19 @@ def guard_failures(counts: dict[str, int], rejected: Counter, n_sightings: int, 
         failed = crop_stats.get("cdn_failed", 0)
         if looked and failed / looked > guards.max_crop_fail_share:
             out.append(f"{failed} of {looked} crops could not be downloaded")
-    if n_sightings >= guards.empty_run_min_sightings and counts.get("labels", 0) == 0:
+    if n_sightings >= guards.empty_run_min_sightings and counts.get("labels", 0) + counts.get("withheld", 0) == 0:
         out.append(f"no labels from {n_sightings} sightings")
     return out
+
+
+def _write_stranger_file(path: Path, obj: dict) -> None:
+    """The night's stranger record, whole or not at all (temporary file, then replace)."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(_clean(obj), fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 def _processed_sids(emb_root, face_id, body_id, facility: str, day: str) -> set[str] | None:
@@ -167,9 +185,13 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
               tz_name: str = "Asia/Shanghai", dry_run: bool = False, guards: Guards = Guards(),
               keep_crops: bool = False, worker_id: str | None = None, vet=None, verify_root=None,
               earlier: EarlierPolicy = EarlierPolicy(), params: Params = Params(),
+              strangers_only: bool = False, stranger_nights: int = 7,
               now_ms=lambda: int(time.time() * 1000), log=print) -> dict:
     """``models``: a loaded model set (embeds what the cache lacks); ``None`` = use the cache only,
-    with ``face_id`` / ``body_id`` naming the cached models (tests, re-runs)."""
+    with ``face_id`` / ``body_id`` naming the cached models (tests, re-runs).
+
+    ``strangers_only``: send only the confirmed strangers' rows; the names are still decided and written to the
+    local files (a dry run still sends nothing). ``stranger_nights``: how many nights up to ``day`` it reads."""
     if models is not None:
         face_id, body_id = models.face_id, models.body_id
     if not face_id:
@@ -214,11 +236,50 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
                            extra={"dry_run": dry_run, "namer": "regroup", "regroup": summary_regroup}, vet=vet, log=log)
         by_sid = {s.sighting_id: s for s in decided["sightings"]}
         keep = [l for l in decided["labels"] if not by_sid[l.sighting_id].has_overlay]
-        rows = [label_row(l) for l in keep]
+        name_rows = [label_row(l) for l in keep]
+        sres, stranger_failure, status, stranger_rows, dropped = {}, None, None, [], 0
+        if verify_root is not None:
+            # Everything about the strangers happens inside this try (the step, reading its answer, the night's file):
+            # whatever goes wrong there, the names go on alone. KeyboardInterrupt / SystemExit are not caught.
+            stranger_file = Path(out_dir) / f"newpeople_{fac}_{day}_{run_id[:8]}.json"
+            named = {l.sighting_id for l in decided["labels"]}  # one sighting, one row per run
+            try:
+                sres = strangers.night(client, facility_id, day, verify_root=verify_root, runs_dir=out_dir,
+                                       emb_root=emb_root, nights=stranger_nights, test_runs=earlier.test_runs,
+                                       pulled=dict(overlays), write=not dry_run, log=log) or {}
+                status = sres.get("status")
+                got = sres.get("rows") or []
+                stranger_rows = [_clean(r) for r in got if r["sighting_id"] not in named]
+                dropped = len(got) - len(stranger_rows)
+                if status is not None and status != "no_registry":
+                    _write_stranger_file(stranger_file, {
+                        "run_id": run_id, "day": day, "status": status,
+                        "rows": [{"sighting_id": r["sighting_id"], "person_id": r["person_id"],
+                                  "score": r["confidence"]} for r in stranger_rows],
+                        "summary": sres.get("summary") or {}})
+            except Exception as e:
+                stranger_failure = e.__class__.__name__
+                log(f"[run] {fac} {day}: stranger labels failed: {client.redact(f'{e.__class__.__name__}: {e}')}")
+                sres, status, stranger_rows, dropped = {}, "error", [], 0
+                try:
+                    _write_stranger_file(stranger_file, {"run_id": run_id, "day": day, "status": "error", "rows": [],
+                                                         "summary": {}})
+                except OSError:
+                    pass  # the night's file is only for the report; the failure is already counted
+        sent_names = [] if strangers_only else name_rows
+        rows = sent_names + stranger_rows
         counts.update(labels=len(rows), earlier_added=sum(sorted_["earlier"].added.values()))
-        for r in rows:
+        for r in sent_names:
             k = f"pushed_{r['relation']}"
             counts[k] = counts.get(k, 0) + 1
+        if stranger_rows:
+            counts["pushed_stranger"] = len(stranger_rows)
+        if dropped:
+            counts["stranger_dropped"] = dropped
+        if strangers_only:
+            counts["withheld"] = len(name_rows)
+        if stranger_failure:
+            counts["stranger_error"] = 1
         rejected: Counter = Counter()
         accepted = 0
         if not dry_run:
@@ -234,8 +295,12 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
             counts[f"rejected_{reason}"] = n
         crop_stats = dict(store.stats) if store is not None and getattr(store, "stats", None) else None
         failures = guard_failures(counts, rejected, n_probe, guards, crop_stats=crop_stats)
+        if stranger_failure:
+            failures.append(f"stranger labels failed: {stranger_failure}")
         counts["guard_failures"] = len(failures)
         summary.update(counts=counts, guard_failures=failures, local=local, regroup=summary_regroup)
+        if status is not None and status != "no_registry":
+            summary["strangers"] = {"status": status, **(sres.get("summary") or {})}
         if dry_run:
             log(f"[run] {fac} {day}: dry run, nothing pushed: {counts}")
             return summary

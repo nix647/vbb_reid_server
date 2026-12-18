@@ -4,7 +4,8 @@
 The nightly labeler names a picture only when it clearly fits one listed person's group, so most pictures stay
 unnamed. Here the clearest unnamed faces that are clearly NOT a listed person are grouped by average linkage (a group
 needs the pictures to look alike on average, so it cannot chain), then the pictures that were not clear enough to start
-a group may join one afterwards. Preview only: nothing here names anybody. Pure numpy: no I/O, no randomness, no import
+a group may join one afterwards. Nothing here names anybody. ``assign`` (N12) grows a window's faces into people a
+reviewer already confirmed, given by their face vectors. Pure numpy: no I/O, no randomness, no import
 from the rest of the package, and the same faces in any order give the same answer.
 """
 
@@ -32,6 +33,7 @@ class Face:
     did: str = ""  # camera board
     track: int | None = None  # the board's track
     ts: int = 0  # capture time, ms
+    human_person: str | None = None  # the person a human labelled this picture as (looked at or not): N14 only
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,23 @@ class Result:
     dropped: int  # candidates left out by max_seeds
     leak: tuple[int, int]  # (staff-confirmed listed pictures tested, of which would join a group)
     merge_bar: float | None = None  # N10: the bar pieces are joined at; None when nothing could be joined
+
+
+@dataclass(frozen=True)
+class Stranger:
+    """A person a reviewer confirmed as one new person: fixed, given by the face vectors the reviewer saw (N12)."""
+
+    key: str  # the stranger's id
+    seeds: tuple  # the face vectors a person confirmed (numeric 1-D array-likes)
+
+
+@dataclass(frozen=True)
+class Assigned:
+    joins: dict  # sid -> (stranger key, score): the faces that join a stranger (N12)
+    looks: dict  # sid -> (stranger key, score): faces with human=True that look like a stranger (N14 input)
+    clashes: dict  # stranger key -> same-moment clashes among its joined faces (the N8 count)
+    nights: tuple  # NightBars, in day order, as discover reports them for these faces
+    join_bar: float | None  # the highest join bar of the used nights; None when no night was used
 
 
 @dataclass(frozen=True)
@@ -352,13 +371,12 @@ def _clashes(members: list[int], rows: list[_Row], window: int) -> int:
     return total
 
 
-def discover(faces: Iterable[Face], params: Params = Params()) -> Result:
-    p = params
-    rows = _prepare(faces)
+def _judge_days(rows: list[_Row], U: np.ndarray, p: Params):
+    """N1-N4 for every night of the window. Returns (the NightBars in day order, {day: _Used} of the used nights, the
+    candidate row numbers of all used nights, night by night)."""
     by_day: dict[str, list[int]] = {}
     for i, r in enumerate(rows):
         by_day.setdefault(r.face.day, []).append(i)
-    U = np.stack([r.unit for r in rows]) if rows else np.empty((0, 0))
     nights, used, cands = [], {}, []
     for day in sorted(by_day):
         night, state, c = _judge_day(day, by_day[day], rows, U, p)
@@ -366,6 +384,14 @@ def discover(faces: Iterable[Face], params: Params = Params()) -> Result:
         if state is not None:
             used[day] = state
             cands += c
+    return nights, used, cands
+
+
+def discover(faces: Iterable[Face], params: Params = Params()) -> Result:
+    p = params
+    rows = _prepare(faces)
+    U = np.stack([r.unit for r in rows]) if rows else np.empty((0, 0))
+    nights, used, cands = _judge_days(rows, U, p)
     if not used:
         return Result((), tuple(nights), None, None, 0, 0, (0, 0))
     pair_bar = max(u.pair for u in used.values())
@@ -464,3 +490,59 @@ def discover(faces: Iterable[Face], params: Params = Params()) -> Result:
             tuple(sorted({rows[i].face.did for i in everyone if rows[i].face.did})),
             _clashes(everyone, rows, p.same_moment_ms), tuple(near), pieces[g], tuple(like)))
     return Result(tuple(groups), tuple(nights), pair_bar, join_bar, total, dropped, (tested, would_join), merge_bar)
+
+
+def assign(faces: Iterable[Face], strangers: Iterable[Stranger], params: Params = Params()) -> Assigned:
+    """N12: growth into FIXED people, rule N7 with the groups replaced by the strangers. The faces are prepared (N0)
+    and the nights judged (N1-N4) exactly as discover does. A stranger's centroid is its usable seed vectors, each
+    scaled to length 1, summed and scaled to length 1 (a stranger with no usable seed, or whose seeds cancel out, has no
+    centroid and takes nothing). A face of a used night that is not named, has no human overlay and scores below its own
+    night's gate against every listed person joins the stranger it is most like (a tie goes to the lower key) when that
+    likeness is at or above the join bar, whatever its clarity. N14 input: a face WITH a human overlay, on any night,
+    that is that much like a stranger is listed in ``looks``, whatever its listed scores."""
+    p = params
+    rows = _prepare(faces)
+    U = np.stack([r.unit for r in rows]) if rows else np.empty((0, 0))
+    nights, used, _ = _judge_days(rows, U, p)
+    join_bar = max(u.join for u in used.values()) if used else None
+
+    people = sorted(strangers, key=lambda s: s.key)
+    again = sorted(k for k, n in Counter(s.key for s in people).items() if n > 1)
+    if again:
+        raise ValueError(f"repeated stranger key: {again[0]}")
+    size = U.shape[1] if rows else None  # with no usable face the strangers' seeds must agree among themselves
+    keys, cents = [], []
+    for s in people:
+        units = [u for u in (_unit(v) for v in s.seeds) if u is not None]
+        for u in units:
+            if size is None:
+                size = u.size
+            elif u.size != size:
+                raise ValueError(f"a seed of stranger {s.key} has {u.size} values, expected {size}")
+        c = _scaled(np.stack(units).sum(axis=0)) if units else None
+        if c is not None:
+            keys.append(s.key)
+            cents.append(c)
+    if not keys:
+        return Assigned({}, {}, {}, tuple(nights), join_bar)
+    if not rows:
+        return Assigned({}, {}, {k: 0 for k in keys}, tuple(nights), join_bar)
+
+    S = U @ np.stack(cents).T
+    where = S.argmax(axis=1)  # the first of equal scores: the lower key, as the strangers are in key order
+    score = S[np.arange(len(rows)), where]
+    joins: dict[str, tuple[str, float]] = {}
+    mine: dict[str, list[int]] = {k: [] for k in keys}
+    for u in used.values():
+        for pos, i in enumerate(u.ix):
+            f = rows[i].face
+            if u.best[pos] < u.gate and not f.named and not f.human and score[i] >= join_bar:
+                joins[f.sid] = (keys[where[i]], float(score[i]))
+                mine[keys[where[i]]].append(int(i))
+    looks: dict[str, tuple[str, float]] = {}
+    if join_bar is not None:
+        for i, r in enumerate(rows):
+            if r.face.human and score[i] >= join_bar:
+                looks[r.face.sid] = (keys[where[i]], float(score[i]))
+    clashes = {k: _clashes(m, rows, p.same_moment_ms) for k, m in mine.items()}
+    return Assigned(joins, looks, clashes, tuple(nights), join_bar)

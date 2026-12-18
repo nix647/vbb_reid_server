@@ -23,7 +23,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from vbb_reid_server.newpeople import Face, Params, _average_linkage, discover
+from vbb_reid_server.newpeople import Face, Params, Stranger, _average_linkage, assign, discover
 
 DIM = 4000
 COMMON = 0  # listed people share this dimension
@@ -1051,3 +1051,244 @@ def test_the_result_with_a_listed_like_group_does_not_depend_on_the_order_of_the
         shuffled = list(faces)
         rng.shuffle(shuffled)
         assert discover(shuffled) == expected
+
+
+# 17. growth into fixed, confirmed people (N12) ----------------------------------------------------------------------
+
+
+def one_hot(dim):
+    v = np.zeros(DIM)
+    v[dim] = 1.0
+    return v
+
+
+def seed_vecs(fx, who, n=5, alpha=0.8):
+    """n pictures of unlisted person ``who`` that are NOT among the faces: the seeds of a stranger from outside the
+    window (each has a private dimension of its own, so none of them is a face)."""
+    return tuple(fx.outside_vec(who, alpha) for _ in range(n))
+
+
+def centroid_of(vecs):
+    return unit(np.sum([unit(v) for v in vecs], axis=0))
+
+
+def test_assign_puts_every_face_that_discover_grew_into_a_group_into_that_group_with_the_same_score():
+    fx = Faces()
+    add_listed(fx, "d1")
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(8)])
+    fx.add("d1", "u1-", [fx.outside_vec(1) for _ in range(6)])
+    fx.add("d1", "grow0-", [fx.outside_vec(0, 0.7) for _ in range(2)], quality="low")
+    fx.add("d1", "grow1-", [fx.outside_vec(1, 0.9) for _ in range(2)], quality="low")
+    faces = fx.all()
+    res = discover(faces)
+    vecs = vec_of(faces)
+    assert len(res.groups) == 2 and all(len(g.grown) == 2 for g in res.groups)
+    out = assign(faces, [Stranger(str(k), tuple(vecs[s] for s in g.seeds)) for k, g in enumerate(res.groups)])
+    seeds = {s for g in res.groups for s in g.seeds}
+    got = {sid: v for sid, v in out.joins.items() if sid not in seeds}
+    assert set(got) == {s for g in res.groups for s in g.grown}
+    for k, g in enumerate(res.groups):
+        cen = centroid_of([vecs[s] for s in g.seeds])
+        for sid in g.grown:
+            assert got[sid][0] == str(k)
+            assert got[sid][1] == pytest.approx(float(unit(vecs[sid]) @ cen), abs=1e-9)
+    assert out.nights == res.nights and out.join_bar == res.join_bar
+
+
+def test_seeds_that_are_not_among_the_faces_take_the_matching_faces_and_no_others():
+    fx = Faces()
+    add_listed(fx, "d1")
+    mine = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    fx.add("d1", "u1-", [fx.outside_vec(1) for _ in range(6)])
+    stranger = Stranger("s1", seed_vecs(fx, 0))
+    out = assign(fx.all(), [stranger])
+    vecs = vec_of(fx.faces)
+    cen = centroid_of(stranger.seeds)
+    assert set(out.joins) == set(mine) and out.looks == {}
+    for sid in mine:
+        assert out.joins[sid][0] == "s1"
+        assert out.joins[sid][1] == pytest.approx(float(unit(vecs[sid]) @ cen), abs=1e-9)
+    assert out.clashes == {"s1": 0}
+
+
+def test_a_named_face_and_a_human_face_never_join_and_a_human_face_like_the_stranger_is_listed_in_looks():
+    fx = Faces()
+    add_listed(fx, "d1")
+    plain = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    fx.add("d1", "named-", [fx.outside_vec(0) for _ in range(2)], named=True)
+    human = fx.add("d1", "human-", [fx.outside_vec(0) for _ in range(2)], human=True)
+    human_named = fx.add("d1", "humannamed-", [fx.outside_vec(0)], human=True, named=True)
+    fx.add("d1", "humanother-", [fx.outside_vec(1)], human=True)  # a human picture of somebody else: not like it
+    out = assign(fx.all(), [Stranger("s1", seed_vecs(fx, 0))])
+    assert set(out.joins) == set(plain)
+    assert set(out.looks) == set(human) | set(human_named)
+    assert all(key == "s1" and score > out.join_bar for key, score in out.looks.values())
+
+
+def test_a_human_face_like_the_stranger_is_listed_on_a_night_that_is_not_used_and_above_its_listed_gate():
+    fx = Faces()
+    add_listed(fx, "d1")
+    seeds = seed_vecs(fx, 0, n=8)
+    cen_a = centroid_of([f.vec for f in fx.faces if f.listed == "pA"])  # d1's pA only: d2 is added below
+    # half pA, half the stranger: 0.707 against pA's centroid (the gate is about 0.544) and 0.707 against the stranger
+    both = math.sqrt(0.5) * cen_a + math.sqrt(0.5) * centroid_of(seeds)
+    human = fx.add("d1", "both-human-", [both], quality="low", human=True)
+    plain = fx.add("d1", "both-plain-", [both], quality="low")
+    add_listed(fx, "d2", persons=("pA",))  # one listed person: that night is not used
+    far_human = fx.add("d2", "far-human-", [fx.outside_vec(0)], human=True)
+    far_plain = fx.add("d2", "far-plain-", [fx.outside_vec(0)])
+    out = assign(fx.all(), [Stranger("s1", seeds)])
+    d1, d2 = out.nights
+    assert (d1.status, d2.status) == ("used", "no_listed")
+    assert float(unit(both) @ cen_a) > d1.gate + 0.1  # setup check: listed score above the gate
+    assert float(unit(both) @ centroid_of(seeds)) > out.join_bar + 0.01  # setup check: like the stranger
+    assert set(out.looks) == set(human) | set(far_human)
+    assert not (set(out.joins) & (set(plain) | set(far_plain)))  # at or above the gate / night not used: no join
+    assert out.joins == {}
+
+
+def test_a_face_joins_only_at_or_above_the_join_bar():
+    fx = Faces()
+    add_listed(fx, "d1")
+    seeds = seed_vecs(fx, 0, n=8)
+    strangers = [Stranger("s1", seeds)]
+    base = fx.all()
+    join = assign(base, strangers).join_bar
+    cen = centroid_of(seeds)
+
+    def like(score, tag):  # likeness `score` to the centroid, nothing in common with any listed person
+        return Face(f"d1-{tag}", "d1", score * cen + math.sqrt(1 - score ** 2) * one_hot(FREE), None)
+
+    above, below = like(join + 0.01, "above"), like(join - 0.01, "below")
+    out = assign(base + [above, below], strangers)
+    assert out.join_bar == join
+    assert set(out.joins) == {above.sid}
+    assert out.joins[above.sid] == ("s1", pytest.approx(join + 0.01, abs=1e-9))
+
+
+def test_without_a_used_night_nothing_joins_nothing_looks_and_the_join_bar_is_none():
+    fx = Faces()
+    add_listed(fx, "d1", persons=("pA",))
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    fx.add("d1", "human-", [fx.outside_vec(0)], human=True)
+    out = assign(fx.all(), [Stranger("s1", seed_vecs(fx, 0))])
+    assert [n.status for n in out.nights] == ["no_listed"]
+    assert (out.joins, out.looks, out.clashes, out.join_bar) == ({}, {}, {"s1": 0}, None)
+
+
+def test_without_strangers_or_without_faces_nothing_is_assigned_but_the_nights_and_the_join_bar_are_reported():
+    fx = Faces()
+    add_listed(fx, "d1")
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    faces = fx.all()
+    res = discover(faces)
+    out = assign(faces, [])
+    assert (out.joins, out.looks, out.clashes) == ({}, {}, {})
+    assert out.nights == res.nights and out.join_bar == res.join_bar and out.join_bar is not None
+    empty = assign([], [Stranger("s1", (one_hot(10),))])
+    assert (empty.joins, empty.looks, empty.clashes, empty.nights, empty.join_bar) == ({}, {}, {"s1": 0}, (), None)
+
+
+@pytest.mark.parametrize("seeds", [
+    (), (np.full(DIM, np.nan), [], None, "text"), (one_hot(10), -one_hot(10)),
+], ids=["no seeds", "only unusable seeds", "seeds that cancel out"])
+def test_a_stranger_without_a_usable_seed_or_whose_seeds_cancel_out_takes_nothing(seeds):
+    fx = Faces()
+    add_listed(fx, "d1")
+    mine = fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(6)])
+    faces = fx.all()
+    good = Stranger("good", seed_vecs(fx, 0))
+    out = assign(faces, [Stranger("bad", seeds), good])
+    assert set(out.joins) == set(mine) and {key for key, _ in out.joins.values()} == {"good"}
+    assert set(out.clashes) == {"good"}
+    assert out == assign(faces, [good])
+    assert assign(faces, [Stranger("bad", seeds)]) == assign(faces, [])
+
+
+def test_a_seed_of_another_size_than_the_faces_raises_naming_the_stranger():
+    fx = Faces()
+    add_listed(fx, "d1")
+    faces = fx.all()
+    with pytest.raises(ValueError, match="stranger odd "):
+        assign(faces, [Stranger("fine", seed_vecs(fx, 0)), Stranger("odd", (np.ones(5),))])
+
+
+def test_without_any_usable_face_seeds_of_two_different_sizes_raise_naming_the_stranger():
+    with pytest.raises(ValueError, match="stranger b "):
+        assign([], [Stranger("b", (np.ones(4),)), Stranger("a", (np.ones(3),))])
+    with pytest.raises(ValueError, match="stranger m "):
+        assign([Face("x", "d1", [float("nan")] * 3, 1.0)], [Stranger("m", (np.ones(3), np.ones(4)))])
+
+
+def test_a_repeated_stranger_key_raises():
+    seeds = (np.ones(4),)
+    with pytest.raises(ValueError, match="dup"):
+        assign([], [Stranger("dup", seeds), Stranger("other", seeds), Stranger("dup", ())])
+
+
+def test_a_face_equally_close_to_two_strangers_goes_to_the_lower_key_whatever_their_order():
+    fx = Faces()
+    add_listed(fx, "d1")
+    # the face looks 0.7071 like both (above the join bar 0.677): the vectors are exact, so the two scores are equal
+    between = np.zeros(DIM)
+    between[10] = between[11] = 1.0
+    sid = fx.add("d1", "between-", [between])[0]
+    faces = fx.all()
+    a = Stranger("a", (one_hot(11),))  # the lower key has the higher dimension, so a first-found rule would pick "b"
+    b = Stranger("b", (one_hot(10),))
+    for order in ([a, b], [b, a]):
+        out = assign(faces, order)
+        assert out.joins == {sid: ("a", pytest.approx(2 ** -0.5, abs=1e-12))}
+
+
+def test_two_joined_faces_of_one_stranger_on_one_camera_in_different_tracks_within_the_window_are_a_clash():
+    fx = Faces()
+    add_listed(fx, "d1")
+    pair = fx.add("d1", "pair-", [fx.outside_vec(0) for _ in range(2)], did="cam1", track=[1, 2], ts=[0, 500])
+    calm = fx.add("d1", "calm-", [fx.outside_vec(1) for _ in range(2)], did="cam1", track=[3, 3], ts=[0, 500])
+    strangers = [Stranger("s1", seed_vecs(fx, 0)), Stranger("s2", seed_vecs(fx, 1))]
+    faces = fx.all()
+    out = assign(faces, strangers)
+    assert set(out.joins) == set(pair) | set(calm)
+    assert out.clashes == {"s1": 1, "s2": 0}
+    # 500 ms apart is not closer than a 500 ms window
+    assert assign(faces, strangers, Params(same_moment_ms=500)).clashes == {"s1": 0, "s2": 0}
+
+
+def test_the_assignment_does_not_depend_on_the_order_of_the_faces_or_of_the_strangers():
+    fx = Faces()
+    add_listed(fx, "d1")
+    add_listed(fx, "d2", c2=0.5, t2=0.1)
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(9)], did="cam1", track=list(range(9)),
+           ts=[k * 300 for k in range(9)])
+    fx.add("d2", "u0-", [fx.outside_vec(0) for _ in range(7)])
+    fx.add("d1", "u1-", [fx.outside_vec(1) for _ in range(6)])
+    fx.add("d1", "grow-", [fx.outside_vec(0, 0.7) for _ in range(3)], quality="low", did="cam2", track=[1, 2, 3],
+           ts=[10, 20, 30])
+    fx.add("d1", "c-", [fx.outside_vec(0)], human=True, named=True, confirmed="pA")
+    fx.add("d2", "h-", [fx.outside_vec(1)], human=True)
+    faces = fx.all()
+    strangers = [Stranger("s1", seed_vecs(fx, 0)), Stranger("s2", seed_vecs(fx, 1)),
+                 Stranger("s3", (np.full(DIM, np.nan),))]
+    expected = assign(faces, strangers)
+    assert expected.joins and expected.looks and any(expected.clashes.values())
+    assert set(expected.clashes) == {"s1", "s2"}
+    rng = np.random.default_rng(5)
+    for _ in range(5):
+        shuffled, reordered = list(faces), list(strangers)
+        rng.shuffle(shuffled)
+        rng.shuffle(reordered)
+        assert assign(shuffled, reordered) == expected
+
+
+def test_a_face_built_without_human_person_has_none_and_discover_gives_the_same_result_with_or_without_it():
+    assert Face("s", "d1", np.ones(3), 1.0).human_person is None
+    fx = Faces()
+    add_listed(fx, "d1")
+    fx.add("d1", "u0-", [fx.outside_vec(0) for _ in range(8)])
+    fx.add("d1", "grow-", [fx.outside_vec(0, 0.7) for _ in range(2)], quality="low")
+    faces = fx.all()
+    res = discover(faces)
+    assert res.groups and res.groups[0].grown
+    tagged = [replace(f, human_person="pQ" if k % 2 else None) for k, f in enumerate(faces)]
+    assert discover(tagged) == res

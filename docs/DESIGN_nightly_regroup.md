@@ -520,7 +520,8 @@ activated, as now.
 
 ## What this does not do yet
 
-- Naming a new person in the nightly run (the preview below only finds them).
+- Naming a new person in the nightly run without a reviewer (the preview below only finds them; people a reviewer
+  confirmed are handled in "Confirmed strangers in the nightly run (#175)").
 - Using "two people in one frame are different people".
 - Earlier nights for clothes (clothes change from day to day).
 
@@ -710,7 +711,130 @@ person's two window centroids 0.85-0.94; no group of the first builds looked lik
 **Not judged yet.** No human has looked at these groups. The numbers above say the groups do not chain, do not take
 staff's pictures and are seen again on later nights; they do not say a group is one person, or that the person is not
 on the list. The preview page exists for that: a person looks at each group and answers whether it is one person and
-whether that person is on the list. Until enough groups are judged, nothing here is wired into the nightly run.
+whether that person is on the list. What the nightly run does with the people a reviewer confirmed is in the next
+section, "Confirmed strangers in the nightly run (#175)"; the preview and `discover` themselves still change no label.
+
+## Confirmed strangers in the nightly run (#175)
+
+Owner, 2026-12-17/18: the nightly run may label pictures as "stranger S" for people a reviewer confirmed as ONE new person
+(a person on no list). The backend accepts a row `{"sighting_id", "state": "stranger", "relation": "promote", "via":
+"face", "confidence", "person_id": "m_" + 12 lowercase hex}` only on a picture the board did not name as a registered
+person and no human labelled. DHW's runs send ONLY these rows for now (`run --strangers-only`, see `docs/DEPLOY.md`); its
+names for registered people stay local. Code: `src/vbb_reid_server/strangers.py` (this section's N13, N14, the registry, the
+rows and `report`), `newpeople.assign` (N12), `newpeople_page.window_faces` (the shared reader of a window of nights).
+
+**The registry**: `<verify root>/newpeople/strangers.json`, made and changed only by `newpeople-confirm` and by the
+nightly step's retirement (N14).
+
+```
+{"version": 1, "facility_id": "5", "face_model_id": "<id>", "dim": 512,
+ "strangers": [{"id": "m_0123456789ab", "created_at": <s>, "status": "active" | "withdrawn" | "retired",
+                "retired_at": null, "named_as": null,
+                "sources": [{"built_at": <int>, "groups": [0, 6],
+                             "seeds": [{"sighting_id": "...", "day": "2026-12-12"}],
+                             "vectors": "<base64 of float32 little-endian, len(seeds) x dim, rows in seeds order>"}]}]}
+```
+
+- `load` returns None when the file is missing. Anything else that is not exactly this shape raises `ValueError` naming the
+  file: not JSON, not an object, `version` not 1, an id that does not match `^m_[0-9a-f]{12}$` or repeats, a status
+  outside the three, a source whose vectors do not decode to `len(seeds) x dim` finite numbers, `dim` not a positive whole
+  number. **A damaged registry is never written over**: `confirm` and `night` fail first.
+- A change is read, applied and written inside ONE exclusive `flock` on `strangers.lock`, the file re-read inside the
+  lock. The old file is first copied to `strangers.json.prev` (a temporary file, then a swap), then the new one is written
+  whole or not at all. The registry is the only state; the vectors are stored in it so a night never reads the old nights'
+  face caches for them.
+- A stranger's vectors = all its sources' vectors, in source (`built_at`) order.
+- Logs, reports and the nightly summary hold counts and the last 4 characters of an id, never a person id, a sighting id or
+  a link.
+
+- **N12. Growth into fixed people** (`newpeople.assign`; rule N7 with the groups replaced by the strangers). Faces are
+  prepared (N0) and days judged (N1-N4) exactly as `discover` does; `join_bar` = the highest `join` of the used days (None
+  when no day is used). A stranger's centroid = its usable seed vectors (N0), each scaled to length 1, summed, scaled to
+  length 1; a stranger with no usable seed, or whose seeds cancel out, has no centroid and takes nothing. A seed of another
+  size than the faces raises `ValueError` naming the stranger; a repeated key raises. A face of a USED day with `named`
+  false and `human` false, of any clarity, whose highest score against its own day's listed centroids is strictly below that
+  day's gate, **joins** the stranger it scores highest against (a tie: the lower key) when that score is `>= join_bar`.
+  Faces with `human` true that look as much like a stranger (any day of the window, whatever their listed scores) are
+  **looks**: the input of N14. `clashes` per stranger counts pairs of joined faces on one camera, in different tracks,
+  closer than `same_moment_ms` (N8): a stranger with clashes probably holds more than one person.
+- **N13. Who is a confirmed new person, and which id they keep** (`newpeople-confirm`, by hand, after the reviewer judged
+  the groups). Reads `preview.json` and `marks.json`; the answers must be of the same build (`built_at`).
+  - *People.* Groups joined along every `same_as` answer (undirected) are one candidate. It is a confirmed new person when
+    EVERY group in it is `one == "yes"`, every `who` in it is `new` or absent and at least one is `new`. Otherwise it is
+    skipped with the first reason that applies: `bad_link` (a `same_as` that is not another group), `not_one_person`
+    (a group whose `one` is not yes, unanswered included), `listed` (a `who` naming a listed person), `cant`, `no_answer`.
+    A single group nobody answered and nobody links to is not reported.
+  - *Seeds.* For its groups in number order, the shown pictures that are seeds and not in the group's `wrong` list, each
+    sighting once: the pictures a person saw and did not reject. Never the joined (grown) pictures.
+  - *Vectors.* Per seed day: that night's run record (`night_run`, namer `regroup`), its `face_model_id`, the face table and
+    `usable_faces` exactly as the preview's build reads them. A seed without a usable vector, or on a night whose face model
+    is not the registry's (the first confirm sets `face_model_id` and `dim`), is left out and counted. A person with fewer
+    than `min_group` usable seeds is skipped: `few_seeds`.
+  - *Which id* (people in order of their lowest group number; `B` = the preview's `built_at`, anchor = the person's lowest
+    group number): (1) a stranger with a source of build `B` whose lowest group is the anchor keeps its id; (2) else, among
+    strangers with NO source of build `B` and not taken in this call, the one whose centroid (all its vectors) is most like
+    the person's centroid, when that is `>=` the preview's merge bar (ties: the earlier `created_at`, then the lower id);
+    when that stranger is `retired` the person is skipped: `named_already` (the app already names them); (3) else a new
+    id, `"m_" + secrets.token_hex(6)`, drawn again while it repeats. A preview without a merge bar while the registry holds
+    a stranger with a source of another build raises: it cannot tell a new person from one confirmed before.
+  - *Writing.* The chosen stranger's source for build `B` is replaced (other builds' sources stay); `status` becomes
+    `active` unless it is `retired`. A stranger with a source of build `B` that no person chose in this call (the reviewer
+    changed an answer) loses that source when it has an earlier one; with none, **its last source stays** (it is how rule
+    1 or 2 finds the person again, with the same id) and an `active` stranger becomes `withdrawn`. A `retired` stranger
+    keeps its sources for the same reason: they let rule 2 say `named_already`. `--dry-run` computes the report and writes
+    nothing; a call that changes nothing writes nothing (and leaves `.prev` alone).
+  - *Report* (counts and id tails): `{"built_at", "people": [{"id_tail", "groups" (1-based), "seeds", "left_out", "what":
+    "new" | "kept" | "matched" | "retired" (confirmed again, but the app named them: no rows)}], "skipped": [{"groups",
+    "why"}], "withdrawn": [tails], "written"}`.
+- **N14. Retirement** (`strangers.night`, before the rows). When humans name the pictures that look like a stranger as
+  somebody on the list, the stranger is no longer unregistered. For each active stranger: `touched` = the number of its
+  `looks` (faces with a human overlay, any day of the window that look like it, N12); per person, how many of them a human
+  labelled as that person (`Face.human_person`: the folded `person_id` of the backend's human `known` label, looked at or
+  not); `top` = the highest count (ties: the lower person id). **Retired when `top >= 3` and `2 * top > touched`**:
+  `status = retired`, `retired_at`, `named_as` = that person. With `write` the registry is saved (the change re-applied on
+  the copy read inside the lock); without it nothing is written. Either way a stranger retired tonight gives no rows tonight.
+  A retired stranger never comes back by itself (see the limits).
+- **Rows** (`strangers.night`). Statuses: `no_registry` (no file: returned before any network call or other file read),
+  `other_facility`, `no_active`, `night_unreadable` (tonight's own run record, labels file, face cache or pull could not
+  be read; the summary's `why` is the night's status), `other_model` (tonight's run record names another face model than
+  the registry's: its
+  vectors would mean something else), `ok`. The faces of an EARLIER night of the window whose run used another face
+  model are left out of N12 and N14 for the same reason. A damaged registry raises `ValueError`. For each face that joined
+  an ACTIVE
+  stranger (N12) on the probe day (`days_of[sid] == day`; earlier nights of the window only help N12 and N14), whose
+  `board_state` is not `known`, that has NO row in the night's labels file (known or flag) and no human overlay:
+  `{"sighting_id", "state": "stranger", "relation": "promote", "via": "face", "confidence": round(score, 5), "person_id": <the
+  stranger's id>, "face_sim": round(score, 5), "margin": null, "body_sim": null, "evidence": {"rule": "newpeople", "join_bar":
+  <the bar>}}`, in sighting order. The caller (`run.py`) drops a row whose sighting already has a name row in the same run.
+- **Summary** (counts only, kept in the run's `newpeople_<facility>_<day>_<run>.json` and read by `newpeople-report`):
+  `join_bar`, the nights' statuses, per stranger `{id_tail, rows, window (joins over the whole window), clashes}`, the
+  tails retired tonight, and per camera over the day's pictures without a human overlay: `classes_before` (distinct board
+  `provisional` ids among pictures the board called stranger), `loose_before` (stranger pictures with none), the same two
+  `_after` leaving out the pictures that got a row, `machine_cards` (distinct strangers with a row on that camera) and
+  `from_uncertain` (rows there whose picture the board did not call stranger). Every pulled picture of the day is
+  counted, with or without a usable face (`window_faces`'s `info` lists them all), so the numbers are the cards the app
+  would show for that camera and day.
+
+**What the reviewer's pictures are used for.** Only the shown pictures that are seeds and that nobody marked "not this
+person". They become the stranger's fixed vectors. Pictures that joined a group afterwards (the grown ones) and every
+picture a night assigns later are never added to the seeds, so the person cannot drift: a wrong assignment today does not
+move tomorrow's centroid.
+
+**Known limits.**
+
+- The reviewer's later answers take effect only when `newpeople-confirm` is run again. A person answered "no" afterwards
+  keeps getting rows until then.
+- A retired stranger does not come back by itself; a person who was named wrongly by humans is un-retired by editing the
+  registry by hand (it is a plain file, and `strangers.json.prev` holds the one before).
+- The moving of a group between two people of one build keeps both ids only while each person's LOWEST group number does
+  not change (rule 1); a person whose lowest group changes is matched by likeness only against strangers of OTHER builds
+  and may get a new id (the old one is `withdrawn`).
+- A confirm run while a night's files are unreadable (face cache missing) leaves those seeds out; a person left with fewer
+  than `min_group` is skipped, and its stranger of this build is withdrawn. Running confirm again with the files back
+  brings it back with the same id.
+- Rows are built from `window_faces`'s faces only: a picture without a usable face is never labelled (it is still
+  counted in the card summary, where it stays on the board's card).
+- First real push of these rows waits for the backend's stranger support (`docs/DEPLOY.md`).
 
 ## Evaluation before wiring
 
