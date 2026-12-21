@@ -53,6 +53,11 @@ is not topped up (E5).
 - **Impostors of a group**: pictures held by the *other* groups, and other people's anchors.
 - **Floor of a group**: the score that only a share `fmr` of its impostors exceed. Per group, per site, per night,
   and per quality class (F5).
+- **Own bar of a group**: the score below which only a share `own_share` of the group's own members fall (their
+  leave-one-out scores, per quality class). A picture below it does not look like that person the way their own
+  pictures do (F5).
+- **Naming bar**: what a face must score to be named: the higher of the floor and the own bar. The floor says "more
+  than the other listed people look like this person", the own bar says "as much as this person's own pictures do".
 - **Face quality**: how clear a face is, by the face model's own measure (the length of its feature vector before
   scaling). Low quality = a blurred, turned or small face.
 - **Hard picture**: a face among the least clear share `hard_share` of the night's work set. Every other face is
@@ -85,8 +90,8 @@ class Params:
     dup_share: float = 0.25   # see "Disputes"
     body_topk: int = 3
     hard_share: float = 0.25  # share of the least clear faces judged by bars of their own (F5); 0 = one class
-    stranger_face_bar: float = 0.36   # a face name on a picture the board called a stranger needs this score; only
-                                      # regroup_night reads it (the visitor rule, see Wiring W2)
+    own_share: float = 0.05   # a name also needs a score above this quantile of the group's own members' scores
+                              # (F5); inside (0, 0.5), and no value turns it off (owner 2026-12-21)
 
 @dataclass(frozen=True)
 class Name:
@@ -95,7 +100,7 @@ class Name:
     via: str | None           # "anchor" | "face" | "body" | None
     score: float | None       # named: that person's score; ambiguous / not_nearest: the best CLEARED group's score;
                               # otherwise the picture's best score
-    floor: float | None       # the floor that score was compared with
+    floor: float | None       # the bar that score was compared with: for faces the naming bar (F5), for clothes the floor
     reason: str               # see "Reasons"
     others: tuple[str, ...]   # ambiguous: every group whose floor it cleared; disputed: the names in dispute;
                               # not_nearest: the cleared group's names, then the nearest group's; a face that
@@ -113,6 +118,9 @@ class GroupReport:
     coverage: float | None    # share of its own members whose LOO score clears the bar of their own class
     disputed_with: tuple[str, ...]
     floor_hard: float | None = None   # the bar for hard pictures (faces only; bodies leave it None)
+    own_bar: float | None = None      # the own bar for easy pictures (faces only; None when the group has fewer than
+                                      # 2 members with a score, and then it names nothing; bodies leave it None)
+    own_bar_hard: float | None = None # the own bar for hard pictures (faces only)
 
 @dataclass(frozen=True)
 class Result:
@@ -129,8 +137,8 @@ class Result:
 def regroup(items: Iterable[Item], params: Params = Params()) -> Result: ...
 ```
 
-`Params.__post_init__` rejects `fmr` outside (0, 1), `dup_share` outside (0, 1], `hard_share` and `stranger_face_bar`
-outside [0, 1),
+`Params.__post_init__` rejects `fmr` outside (0, 1), `dup_share` outside (0, 1], `hard_share` outside [0, 1),
+`own_share` outside (0, 0.5) (NaN included),
 `min_core` below 2 (a group of one cannot be scored without itself) and the other counts below 1. A person string
 containing `|` raises `ValueError`: `|` joins the names of a disputed set.
 
@@ -243,6 +251,33 @@ bar it cleared is `not_nearest`: a group too thin for a bar can stop a wrong nam
 `GroupReport.floor` is the easy floor, `floor_hard` the hard one, and `Name.floor` the floor of the picture's own
 class.
 
+**The own bar** (owner 2026-12-21: "It is WRONG to force every sighting to only registered persons, it is not a feature
+to be turned on or off."). A floor is set from how the *other* listed people score, so on its own it only says "more
+like this person than the other listed people are". With four listed people, a visitor who looks a little like one of
+them clears that person's floor. So a name also needs a score above the group's **own bar**, per class:
+
+- own scores: the leave-one-out scores against `g` of the members of `g` (anchors included) of class `c`, finite values
+  only. With fewer than `min_core` of them, all the members of `g` (both classes), however few: a group held alive by
+  three confirmed pictures gets its bar from those three. Only with fewer than 2 finite member scores (a single
+  member has no leave-one-out score) does `g` have no own bar (`None`).
+- own bar = their `own_share` quantile (`numpy.quantile`, default method; `own_share` 0.05).
+- naming bar = `max(floor, own bar)`, so the own bar never lowers a bar. A group without a floor, or without an own
+  bar, has no naming bar: it names nothing and makes nothing ambiguous (`no_floor` when it would have been the best
+  group), whatever its other bar. A group whose own pictures cannot say what "looks like this person" means must not
+  hand out names; falling back to the floor alone would force a name on anything that looks more like it than the
+  other listed people do.
+
+The naming bar is used in F6 only (`cleared`, `ambiguous`, `not_nearest`, `below_floor` and `Name.floor` all use it).
+Cleaning (F4) keeps the floors: a bar that is a quantile of the members would take the bottom share of them out every
+round and wear the groups away. `GroupReport.floor` / `floor_hard` and `coverage` stay the impostor floors; the own
+bars are reported as `own_bar` / `own_bar_hard`. A picture stopped by the own bar is `below_floor`, with `others` the
+nearest group's names, like any face that cleared no bar. By construction about `own_share` of a group's own members
+sit under its own bar, so a few members of every group go unnamed (the lowest-scoring ones); that is the price of
+the rule. (Measured 2026-12-21 on office-linaro, 37 nights, 622 owner answers, 23 of them "someone else": the installed code named
+16 of the 23 "someone else" pictures; on 2026-12-19 one visitor got about 31 face names for one person at a face score
+median of 0.36, while that person's own confirmed pictures scored far higher. With the own bar, a replay named 1 of the
+23 and 333 right names instead of 343.)
+
 A known limit (adversarial review, 2026-11-21): a confirmed picture is a member of its person's group for good,
 so it is an impostor of every other group for good. Confirmed pictures are mostly corrections of the board, so
 they tend to look like the group they were confused with, and below `1 / fmr` impostor scores the counted floor is
@@ -254,7 +289,7 @@ pictures and set only the hard bar.
 
 - It has an anchor: `person=anchor`, `via="anchor"`, `reason="anchor"`. Always, whatever the scores say.
 - Otherwise score it against every active group (LOO where it is a member) and collect the groups with
-  `score > floor`, each floor of the picture's own class.
+  `score > naming bar`, each bar of the picture's own class.
   - exactly one, and it is also the picture's **nearest** group (the active group it scores highest against; ties
     go to the lower group index):
     - a real person: named, `via="face"`, `reason="named"`;
@@ -304,6 +339,12 @@ limit for faces that fit nobody, a visitor with someone's clothes could get that
 on the 117 office-linaro answers; 11 fewer clothes names over six nights, the ones pointing away from the face.)
 When clothes give no name, a picture with a usable face keeps its face answer (its reason, score and floor); a
 picture without one gets the clothes answer's reason.
+
+Clothes have no own bar (owner 2026-12-21, measured: the same bar on clothes cost 49 of 196 right clothes names and
+stopped no further "someone else" picture). Their bars are still set only against the other listed people. Clothes
+names come from that night's face names, so the face own bar (F5) removes the clothes names that follow a visitor's
+face names; a visitor who never shows a clear face and dresses like a listed person can still get a clothes name
+(open, #197).
 
 (Checked on office-linaro 11-13..18, 2026-11-21: 132 pictures had a usable face but no face lock. Clothes named 44
 of them; 2 of 2 among your answers were right, and the 33 the nightly job had also named were named alike. Every
@@ -481,20 +522,20 @@ activated, as now.
     answer's via `, confidence=score, margin=None, face_sim=` score when via face `, body_sim=` score when via body
     `, evidence={"reason", "floor", "others"})`. A probe with a human overlay gets its row in the file like any other;
     the run never pushes it (unchanged rule of `run.py`).
-  - **The visitor rule** (owner 2026-12-18, #196; plan decision 44). A probe whose `board_state` is `stranger`, named via
-    face with a score below `Params.stranger_face_bar` (0.36; a missing score counts as below), gets no row. Names via
-    body, and face names on pictures the board called `known` or `uncertain`, are unchanged. The returned `summary` gains
-    `withheld_board_stranger`, the number of rows left out this way. Why: on office-linaro the nightly path "always tries
-    to match" a visitor to one of the 4 registered people. Of the visitor pictures a person checked, the machine named 4 by
-    face (scores 0.25, 0.29, 0.32, 0.35, three of them on pictures the board had called a stranger) and 3 by clothes
-    (0.95-0.96); the board-stranger pictures it named correctly scored 0.40-0.53. On the checked pictures the bar stops 3
-    of the 4 face-named visitors and costs 0 of 272 right face names. Clothes names are not touched: no rule was found.
+  - **No visitor rule** (owner 2026-12-21, plan decision 48; it replaces the rule of 2026-12-18, #196, plan decision
+    44, which held back a face name below a score of 0.36 on a picture the board called a stranger). A picture the board
+    called a stranger is named by the same rule as any other: a face that clears its naming bar (F5) gets a row, one
+    below it does not, and `board_state` plays no part. The rule's own score bar (a `Params` field) and its counter in
+    the summary are gone. Why: with the face own bar, the old rule changed nothing on any checked visitor
+    picture (the 23 "someone else" answers, and the 13 board-stranger pictures of 2026-12-11..17 that nobody renamed),
+    and removing it added 2 face names over 37 nights. The summary's `face_groups` carry `own_bar` and `own_bar_hard`
+    next to the floors; a row's `evidence["floor"]` is the naming bar the name cleared.
 - **W3. `run_night`.** Pulls each earlier night of the look-back (`BackendClient.pull_sightings`; a failed pull is
   `None`), calls `regroup_night`, and pushes relabels as names: the forcing of `allow_relabel` off goes. It writes
   the same files as now (labels CSV with the same columns, `label_check` empty; staff CSV; run JSON). The run JSON
-  gets `"namer": "regroup"` and a `"regroup"` summary: counts by reason and via; per face group its members, floors
-  and whether active; disputes, dissolved, displaced, refuted; the earlier-nights report. Guards kept: rejected rows,
-  promotion share, crop failures, empty run. The thin-references guard goes (it measured the old path's references).
+  gets `"namer": "regroup"` and a `"regroup"` summary: counts by reason and via; per face group its members, floors,
+  own bars and whether active; disputes, dissolved, displaced, refuted; the earlier-nights report. Guards kept:
+  rejected rows, promotion share, crop failures, empty run. The thin-references guard goes (it measured the old path's references).
 - **W4. Check page.** `verify-build` draws from every `known` row whose relation is `promote` or `relabel` (the
   machine's names that differ from the board) with no human label, so it measures the corrections too. With
   `--test-runs` it reads the newest dry run of the night (DHW).
@@ -535,6 +576,7 @@ activated, as now.
   confirmed are handled in "Confirmed strangers in the nightly run (#175)").
 - Using "two people in one frame are different people".
 - Earlier nights for clothes (clothes change from day to day).
+- An own bar for clothes (see B4: measured, it cost right names and stopped nothing more; open, #197).
 
 ## New people (preview, #149)
 

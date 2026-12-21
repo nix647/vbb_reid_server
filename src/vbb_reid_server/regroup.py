@@ -39,8 +39,9 @@ class Params:
     dup_share: float = 0.25  # two names look alike when each one's pictures look this much like the other's
     body_topk: int = 3
     hard_share: float = 0.25  # share of the least clear faces judged by floors of their own (F5); 0 = one class
-    # a face name on a picture the board called a stranger needs at least this score (owner 2026-12-18, #196)
-    stranger_face_bar: float = 0.36
+    # a name also needs a score above this quantile of the group's own members' scores (the picture must look like that
+    # person the way their own pictures do, not only more than the other listed people do; owner 2026-12-21)
+    own_share: float = 0.05
 
     def __post_init__(self):
         if not 0 < self.fmr < 1:
@@ -49,8 +50,8 @@ class Params:
             raise ValueError(f"dup_share must be inside (0, 1], got {self.dup_share}")
         if not 0 <= self.hard_share < 1:
             raise ValueError(f"hard_share must be inside [0, 1), got {self.hard_share}")
-        if not 0 <= self.stranger_face_bar < 1:
-            raise ValueError(f"stranger_face_bar must be inside [0, 1), got {self.stranger_face_bar}")
+        if not 0 < self.own_share < 0.5:  # no value turns it off (owner 2026-12-21)
+            raise ValueError(f"own_share must be inside (0, 0.5), got {self.own_share}")
         if self.min_core < 2:  # a group of one cannot be scored without itself
             raise ValueError(f"min_core must be at least 2, got {self.min_core}")
         for name in ("min_anchors", "min_impostors", "rounds", "body_topk"):
@@ -65,7 +66,7 @@ class Name:
     via: str | None  # "anchor" | "face" | "body" | None
     # named: that person's score; ambiguous / not_nearest: the best CLEARED group's; otherwise the picture's best
     score: float | None
-    floor: float | None  # the floor that score was compared with
+    floor: float | None  # the bar that score was compared with (faces: the naming bar, the higher of floor and own bar)
     reason: str  # anchor named disputed ambiguous not_nearest below_floor no_floor no_groups no_vector
     # ambiguous: every person whose floor it cleared, best first; disputed: the names; not_nearest: the cleared
     # group's names, then the nearest group's; a face that cleared no bar (below_floor / no_floor): the nearest
@@ -85,6 +86,10 @@ class GroupReport:
     coverage: float | None  # share of its own members whose leave-one-out score clears the bar of their own class
     disputed_with: tuple[str, ...]
     floor_hard: float | None = None  # the bar for hard pictures (faces only)
+    # the own bar (F5): where the group's own members score; a name needs max(floor, own bar); None (fewer than 2
+    # members with a score): no names. Faces only: easy / hard
+    own_bar: float | None = None
+    own_bar_hard: float | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,34 @@ def _floors(S: np.ndarray, owner: np.ndarray, active: np.ndarray, p: Params,
         fitted = float(x.mean() + z * x.std())  # covers few scores, where the count is just the highest one
         out.append(max(counted, fitted))
     return out
+
+
+def _own_bars(S: np.ndarray, core: np.ndarray, active: np.ndarray, hard: np.ndarray, p: Params):
+    """Per group and quality class: the ``own_share`` quantile of its members' own (leave-one-out) scores, the class's
+    members only. A class with fewer than min_core of them uses every member of the group, however few; only a group
+    with fewer than 2 finite member scores (or an inactive one) has no own bar (None), and then it names nothing
+    (_naming_bars). Used for naming only, never for cleaning: inside the cleaning a bar that is a quantile of the
+    members would remove the bottom share of them every round."""
+    easy, harsh = [], []
+    for g in range(S.shape[1]):
+        mine = core == g
+        whole = S[mine, g]
+        whole = whole[np.isfinite(whole)]
+        for cls, out in ((~hard, easy), (hard, harsh)):
+            x = S[mine & cls, g]
+            x = x[np.isfinite(x)]
+            if len(x) < p.min_core:
+                x = whole
+            out.append(float(np.quantile(x, p.own_share)) if active[g] and len(x) >= 2 else None)
+    return easy, harsh
+
+
+def _naming_bars(floors: list[float | None], own: list[float | None]) -> list[float | None]:
+    """The bar a name must clear: the higher of the floor and the own bar, never lower than the floor. A group without
+    a floor has none (it names nothing and makes nothing ambiguous), whatever its own bar. Nor has a group without an
+    own bar: its own pictures cannot say what "looks like this person" means, and falling back to the floor alone would
+    force a name on anything that looks more like it than the other listed people do (owner 2026-12-21)."""
+    return [None if f is None or o is None else max(f, o) for f, o in zip(floors, own)]
 
 
 def _coverage(scores: np.ndarray, floor: float | None) -> float | None:
@@ -355,11 +388,13 @@ def _face_step(faces: list[Item], p: Params):
     S = _scores(V, _onehot(core, G))
     S[:, ~active] = -np.inf
     fe, fh = _floors(S, core, active, p, ~hard), _floors(S, core, active, p, hard)
+    oe, oh = _own_bars(S, core, active, hard, p)
+    ne, nh = _naming_bars(fe, oe), _naming_bars(fh, oh)  # what a name must clear; fe / fh stay the impostor floors
     out = {}
     for i, r in enumerate(faces):
         if r.anchor is None:
             out[r.sid] = (Name(r.sid, None, None, None, None, "no_groups", ()) if active.sum() < 2
-                          else _verdict(r.sid, S[i], fh if hard[i] else fe, active, labels, "face"))
+                          else _verdict(r.sid, S[i], nh if hard[i] else ne, active, labels, "face"))
     reports = {}
     for g, lab in enumerate(labels):
         key = "|".join(lab)
@@ -367,7 +402,7 @@ def _face_step(faces: list[Item], p: Params):
         bar = None if fe[g] is None or fh[g] is None else np.where(hard[mine], fh[g], fe[g])  # each member's own class
         reports[key] = GroupReport(key, int(((cand == g) & ~is_anchor).sum()), int(n_anc[g]), int(mine.sum()),
                                    g in own_group, bool(active[g]), fe[g], _coverage(S[mine, g], bar),
-                                   lab if len(lab) > 1 else (), fh[g])
+                                   lab if len(lab) > 1 else (), fh[g], oe[g], oh[g])
     settled = {lab for lab in labels if len(lab) > 1}  # a look-alike pair is a dispute only while its set is disputed
     disputes = sorted(d for d in looks if any(d[0] in lab and d[1] in lab for lab in settled))
     return (out, reports, tuple(disputes), tuple(sorted(displaced)), tuple(sorted(refuted)),

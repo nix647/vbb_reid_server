@@ -8,6 +8,7 @@ impostor scores) the test says so and allows for it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -24,6 +25,8 @@ UNIFORM = _QB[:, 5]
 
 NORMAL = dict(a_c=0.5, a_i=0.8, a_n=0.6)
 HARD = dict(a_c=0.8, a_i=0.6, a_n=0.4)  # different people share about 0.55 of raw similarity
+LOOSE = dict(a_c=0.8, a_i=0.6, a_n=1.0)  # a person's own pictures are spread wide: the own bar (F5) sits low
+CLEAR = dict(a_c=0.0, a_i=1.0, a_n=0.05)  # a picture that is almost exactly its ``who`` vector: a clear likeness
 
 
 def _unit(v):
@@ -79,6 +82,16 @@ def reasons(res, sids):
     return [res.names[s].reason for s in sids]
 
 
+def mostly(res, sids, who, of=None):
+    """``sids`` are named ``who``, except the lowest-scoring few. A name must clear the own bar (F5), a quantile of the
+    scores of the group's own members, so a few members of any group (about ``own_share`` of them) sit below it by
+    construction. Nobody is named anyone else, and no more than that share (and two more, for fresh pictures that land
+    in the tail by chance) goes unnamed. ``of``: the size of the group these pictures are a part of."""
+    got = named(res, sids)
+    assert set(got) <= {who, None}, got
+    assert got.count(None) <= math.ceil(0.05 * (of or len(sids))) + 2, (got.count(None), len(got))
+
+
 def three_people(seed=1, weights=NORMAL):
     """A, B, C: 60 board-named pictures each, plus a few unnamed pictures of each (weak name None)."""
     m = Maker(seed)
@@ -96,10 +109,10 @@ def test_clean_names_keep_their_name_and_unnamed_pictures_find_theirs():
     m.add("dD", "D", 8, weights=dict(a_c=0.1, a_i=0.9, a_n=0.4))  # a 4th person who looks unlike the others
     res = m.run()
     for p in "ABC":
-        assert named(res, m.ids[p]) == [p] * 60  # a member never beats the impostor that set its own floor
-        assert {res.names[s].via for s in m.ids[p]} == {"face"}
-        assert {res.names[s].reason for s in m.ids[p]} == {"named"}
-        assert named(res, m.ids[f"u{p}"]) == [p] * 6
+        mostly(res, m.ids[p], p)  # a member never beats the impostor that set its own floor
+        got = [res.names[s] for s in m.ids[p] if res.names[s].person]
+        assert {n.via for n in got} == {"face"} and {n.reason for n in got} == {"named"}
+        mostly(res, m.ids[f"u{p}"], p)
     assert named(res, m.ids["dD"]) == [None] * 8
     assert reasons(res, m.ids["dD"]) == ["below_floor"] * 8
     assert res.disputes == ()
@@ -124,9 +137,9 @@ def test_pictures_of_b_under_the_name_a_come_out_b(weights):
     m.add("c", "C", 60, weak="C", weights=weights)
     res = m.run()
     assert res.disputes == ()
-    assert named(res, m.ids["x"]) == ["B"] * 18
-    assert named(res, m.ids["a"]) == ["A"] * 42
-    assert named(res, m.ids["b"]) == ["B"] * 60
+    mostly(res, m.ids["x"], "B")
+    mostly(res, m.ids["a"], "A")
+    mostly(res, m.ids["b"], "B")
     # cleaning only removes: B's pictures left A and were named B, but they are not members of B's group
     assert res.face_groups["A"].n_members == 42 and res.face_groups["B"].n_members == 60
 
@@ -151,7 +164,7 @@ def test_hard_site_floors_adapt_without_new_parameters():
     m = three_people(5, HARD)
     res = m.run()
     for p in "ABC":
-        assert named(res, m.ids[p]) == [p] * 60
+        mostly(res, m.ids[p], p)
 
 
 def test_a_larger_fmr_lowers_the_floor():
@@ -187,9 +200,11 @@ def test_when_the_majority_of_a_name_is_another_person_both_names_are_disputed()
     assert ba >= 0.25 and ab >= 0.25
     probes = m.ids["a"] + m.ids["aa"] + m.ids["b"] + m.ids["uB"] + m.ids["uA"]
     assert all(res.names[s].person not in ("A", "B") for s in probes)
-    for s in m.ids["b"] + m.ids["uB"]:  # B's pictures land in the merged set, which gives no name
-        assert (res.names[s].reason, res.names[s].others) == ("disputed", ("A", "B"))
-    assert named(res, m.ids["c"] + m.ids["uC"]) == ["C"] * 66
+    got = [res.names[s] for s in m.ids["b"] + m.ids["uB"]]  # B's pictures land in the merged set, which gives no name
+    assert all(n.person is None and n.others == ("A", "B") for n in got)
+    assert {n.reason for n in got} <= {"disputed", "below_floor"}  # the set's few lowest-scoring pictures: no claim
+    assert sum(n.reason == "disputed" for n in got) >= 0.9 * len(got)
+    mostly(res, m.ids["c"] + m.ids["uC"], "C")
     g = res.face_groups["A|B"]
     assert (g.disputed_with, g.anchor_seeded, g.active) == (("A", "B"), False, True)
     assert "A" not in res.face_groups and "B" not in res.face_groups
@@ -200,10 +215,10 @@ def test_enough_confirmed_pictures_settle_the_dispute():
     res = m.run()
     assert res.disputes == () and res.refuted == () and res.displaced == (("A", "B"),)
     # B's confirmed pictures home in the merged set: it is B's group, and what stays in it is named B
-    assert named(res, m.ids["a"] + m.ids["b"] + m.ids["uB"]) == ["B"] * 114
+    mostly(res, m.ids["a"] + m.ids["b"] + m.ids["uB"], "B")
     # A's confirmed pictures find no home, so A gets a group of its own from them; true A pictures are named A
-    assert named(res, m.ids["uA"] + m.ids["aa"]) == ["A"] * 18
-    assert named(res, m.ids["c"] + m.ids["uC"]) == ["C"] * 66
+    mostly(res, m.ids["uA"] + m.ids["aa"], "A")
+    mostly(res, m.ids["c"] + m.ids["uC"], "C")
     a, b = res.face_groups["A"], res.face_groups["B"]
     assert (a.anchor_seeded, a.n_anchor, a.n_weak) == (True, 20, 0)
     assert (b.anchor_seeded, b.n_anchor, b.n_weak) == (False, 20, 120)
@@ -217,7 +232,7 @@ def test_a_name_whose_person_is_confirmed_in_another_group_is_refuted_and_its_pi
     m.add("c", "C", 60, weak="C")
     res = m.run()
     assert res.displaced == (("B", "A"),) and res.refuted == ("A",)
-    assert named(res, m.ids["b"]) == ["A"] * 60  # B's group is A's
+    mostly(res, m.ids["b"], "A")  # B's group is A's
     assert named(res, m.ids["a"]) == [None] * 60 and reasons(res, m.ids["a"]) == ["below_floor"] * 60
     assert "B" not in {n.person for n in res.names.values()}
     assert res.face_groups["A"].n_weak == 60 and res.face_groups["A"].n_members == 80
@@ -231,7 +246,7 @@ def test_a_confirmed_person_with_a_group_of_their_own_displaces_nobody():
     m.add("c", "C", 60, weak="C")
     res = m.run()
     assert res.displaced == () and res.refuted == () and res.disputes == ()
-    assert named(res, m.ids["b"]) == ["B"] * 60
+    mostly(res, m.ids["b"], "B")
     assert res.face_groups["A"].anchor_seeded is False  # A's weak group was theirs: no group made from anchors
 
 
@@ -286,7 +301,8 @@ def test_enough_votes_make_a_home():
 def test_a_confirmed_person_without_a_group_gets_one_from_enough_anchors():
     m = three_people(45)
     m.add("e", "E", 3, anchor="E")  # min_anchors = 3
-    m.add("ue", "E", 6)
+    # cleaner likenesses than the three confirmed ones: E's own bar comes from only those three, so it is rough
+    m.add("ue", "E", 6, weights=dict(a_c=0.5, a_i=0.8, a_n=0.2))
     m.add("f", "F", 2, anchor="F")  # 2 anchors and nothing else: not enough
     m.add("uf", "F", 6)
     res = m.run()
@@ -345,14 +361,14 @@ def test_an_anchor_without_any_usable_vector_is_still_named():
 
 
 def test_a_picture_halfway_between_two_people_is_ambiguous_best_first():
-    m = three_people(6)
-    mid = _unit(0.6 * ID["A"] + 0.4 * ID["B"])
-    halves = m.add("h", mid, 10)
+    m = three_people(6, LOOSE)  # to clear both names a picture must look like each one's own pictures: wide spread
+    mid = _unit(0.52 * COMMON + 0.65 * ID["A"] + 0.55 * ID["B"])
+    halves = m.add("h", mid, 10, weights=CLEAR)
     res = m.run()
     for s in halves:
         n = res.names[s]
         assert (n.person, n.reason, n.others) == (None, "ambiguous", ("A", "B"))
-    assert named(res, m.ids["A"]) == ["A"] * 60
+    mostly(res, m.ids["A"], "A")
 
 
 # 7. too little to judge --------------------------------------------------------------------------------------------
@@ -370,24 +386,24 @@ def test_one_active_group_names_nothing():
 
 def test_a_group_with_few_impostor_scores_has_no_bar_and_cannot_make_a_picture_ambiguous():
     m = Maker(8)
-    m.add("a", "A", 60, weak="A")
-    m.add("b", "B", 20, weak="B")  # A's impostors: 20 scores, below min_impostors = 30
-    pa = m.add("pa", "A", 6)
-    pb = m.add("pb", "B", 6)
-    mid = m.add("mid", _unit(0.3 * ID["A"] + 0.7 * ID["B"]), 6)  # nearer to B, but A would clear it too
+    m.add("a", "A", 60, weak="A", weights=LOOSE)
+    m.add("b", "B", 20, weak="B", weights=LOOSE)  # A's impostors: 20 scores, below min_impostors = 30
+    pa = m.add("pa", "A", 6, weights=LOOSE)
+    pb = m.add("pb", "B", 6, weights=LOOSE)
+    mid = m.add("mid", _unit(0.52 * COMMON + 0.25 * ID["A"] + 0.75 * ID["B"]), 6)  # nearer to B; A would clear it too
     res = m.run()
     assert res.face_groups["A"].floor is None and res.face_groups["B"].floor is not None
     assert named(res, pa + m.ids["a"]) == [None] * 66
     assert set(reasons(res, pa)) == {"no_floor"}
-    assert named(res, pb + m.ids["b"]) == ["B"] * 26
+    mostly(res, pb + m.ids["b"], "B")
     assert named(res, mid) == ["B"] * 6  # A cannot claim a picture, so it cannot make it ambiguous either
 
 
 def test_a_picture_nearer_to_a_group_without_a_bar_than_to_the_group_it_cleared_is_not_named():
     m = Maker(8)
-    m.add("a", "A", 60, weak="A")  # no bar: its impostors are B's 20 members
-    m.add("b", "B", 20, weak="B")
-    lean = m.add("lean", _unit(0.7 * ID["A"] + 0.3 * ID["B"]), 6)  # clears B's bar (about 0.48), scores 0.8 against A
+    m.add("a", "A", 60, weak="A", weights=LOOSE)  # no bar: its impostors are B's 20 members
+    m.add("b", "B", 20, weak="B", weights=LOOSE)
+    lean = m.add("lean", _unit(0.55 * COMMON + 0.6 * ID["A"] + 0.5 * ID["B"]), 6)  # clears B's bar, nearer to A
     res = m.run()
     assert res.face_groups["A"].floor is None and res.face_groups["B"].floor is not None
     assert "B" not in named(res, lean)  # a group too thin for a bar can stop a wrong name, never give one
@@ -412,7 +428,8 @@ def test_unusable_vectors_count_as_absent_without_raising():
     m.items.append(Item("bad_both", True, None, None, nan, inf))
     res = m.run()
     assert set(reasons(res, [s for s in res.names if s.startswith("bad")])) == {"no_vector"}
-    assert named(res, base) == ["A"] * 40 + ["B"] * 40  # the bad rows did not disturb anyone
+    mostly(res, base[:40], "A")  # the bad rows did not disturb anyone
+    mostly(res, base[40:], "B")
 
 
 def test_a_bad_face_row_does_not_hide_a_good_body():
@@ -481,12 +498,12 @@ def test_bad_params_raise(bad):
 # 9. bodies --------------------------------------------------------------------------------------------------------
 
 
-def with_clothes(seed=12, same_clothes=False):
+def with_clothes(seed=12, same_clothes=False, weights=NORMAL):
     """A, B, C: 80 probes each that have a face and clothes, and 8 more that have clothes only."""
     m = Maker(seed)
     for p in "ABC":
         c = UNIFORM if same_clothes else p
-        m.add(p, p, 80, weak=p, body=c)
+        m.add(p, p, 80, weak=p, body=c, weights=weights)
         m.add(f"nf{p}", None, 8, body=c)
     return m
 
@@ -498,8 +515,10 @@ def test_a_picture_without_a_face_is_named_by_the_clothes_of_the_day():
         got = named(res, m.ids[f"nf{p}"])
         assert got.count(p) >= 7 and all(g in (p, None) for g in got)  # statistical: a fluke makes it ambiguous
         assert {res.names[s].via for s in m.ids[f"nf{p}"] if res.names[s].person} == {"body"}
-        assert named(res, m.ids[p]) == [p] * 80 and {res.names[s].via for s in m.ids[p]} == {"face"}
-    assert res.body_groups["A"].n_members == 80 and res.body_groups["A"].active
+        mostly(res, m.ids[p], p)  # the few the face leaves under its own bar may be named by their clothes instead
+        assert {res.names[s].via for s in m.ids[p] if res.names[s].person} <= {"face", "body"}
+    by_face = sum(res.names[s].via == "face" for s in m.ids["A"])
+    assert by_face >= 74 and res.body_groups["A"].n_members == by_face and res.body_groups["A"].active
 
 
 def test_when_everyone_wears_the_same_uniform_the_clothes_name_nobody():
@@ -508,7 +527,7 @@ def test_when_everyone_wears_the_same_uniform_the_clothes_name_nobody():
     flat = [s for p in "ABC" for s in m.ids[f"nf{p}"]]
     assert sum(p is not None for p in named(res, flat)) <= 3  # statistical, 24 pictures
     # the faces still sort their own pictures
-    assert named(res, m.ids["A"]) == ["A"] * 80
+    mostly(res, m.ids["A"], "A")
 
 
 STRANGER = dict(a_c=0.1, a_i=0.9, a_n=0.4)  # a face unlike everybody's: no face bar is cleared
@@ -525,7 +544,9 @@ def test_a_face_that_fits_nobody_points_at_its_nearest_group_and_clothes_may_agr
     got = named(res, odd)
     assert got.count("A") >= 7 and all(g in ("A", None) for g in got)  # statistical: a fresh picture may clear two bars
     assert {res.names[s].via for s in odd if res.names[s].person} == {"body"}
-    assert [res.body_groups[p].n_members for p in "ABC"] == [80, 80, 80] and "D" not in res.body_groups  # no chaining
+    # no chaining: the pictures clothes named are no examples, the groups hold what the faces named, as without clothes
+    assert [res.body_groups[p].n_members for p in "ABC"] == [plain.body_groups[p].n_members for p in "ABC"]
+    assert "D" not in res.body_groups
 
 
 def test_a_face_that_fits_nobody_is_not_named_by_clothes_that_point_away_from_its_nearest_group():
@@ -576,10 +597,10 @@ def test_a_face_with_fewer_than_two_groups_can_be_named_by_clothes():
 
 
 def test_an_ambiguous_face_may_only_be_named_by_clothes_among_its_own_choices():
-    m = with_clothes()
-    mid = _unit(0.6 * ID["A"] + 0.4 * ID["B"])  # between A and B
-    inside = m.add("in", mid, 8, body="A")  # clothes say A, one of the face's choices
-    outside = m.add("out", mid, 8, body="C")  # clothes say C, which the face did not offer
+    m = with_clothes(weights=LOOSE)  # wide spread, so a picture between A and B can clear both bars
+    mid = _unit(0.52 * COMMON + 0.65 * ID["A"] + 0.55 * ID["B"])  # between A and B
+    inside = m.add("in", mid, 8, body="A", weights=CLEAR)  # clothes say A, one of the face's choices
+    outside = m.add("out", mid, 8, body="C", weights=CLEAR)  # clothes say C, which the face did not offer
     res = m.run()
     plain = Maker_without_body(m, inside + outside)
     assert all(plain.names[s].reason == "ambiguous" and plain.names[s].others == ("A", "B") for s in inside + outside)
@@ -621,7 +642,9 @@ def test_a_disputed_face_is_not_named_by_clothes_even_for_a_person_the_set_names
         m.add(f"p{name}", "D", 60, weak=name)
         m.add(f"an{name}", None, 20, anchor=name, body=name)  # clothes examples: confirmed, no face
     m.add("c", "C", 60, weak="C", body="C")
-    t = m.add("t", "D", 4, body="A")  # a disputed face wearing A's clothes: A is one of the set's names
+    # a disputed face wearing A's clothes: A is one of the set's names. Clear likenesses of the set's face: one under
+    # the set's own bar would be no lock (below_floor), and clothes could then name it among the set's names
+    t = m.add("t", "D", 4, body="A", weights=dict(a_c=0.5, a_i=0.8, a_n=0.1))
     res = m.run()
     assert [(a, b) for a, b, _, _ in res.disputes] == [("A", "B")]
     assert named(res, t) == [None] * 4  # a lock, not just the pointer: the set's own names never come from clothes
@@ -739,7 +762,7 @@ def test_a_handful_under_another_persons_name_is_no_group_and_no_dispute():
     small = m.add("x", "B", 19, weak="X")  # 19 < min_core = 20: X is no group, so no dispute; pool
     res = m.run(Params(min_core=20))
     assert res.disputes == () and "X" not in res.face_groups
-    assert named(res, small) == ["B"] * 19
+    mostly(res, small, "B")
 
 
 def test_a_few_pictures_under_a_tiny_name_stay_in_the_pool_yet_get_named():
@@ -788,14 +811,24 @@ def _exact_vectors(p_b, p_c):
     return vec(1, 0, 0, 0), vec(0.3, b1, 0, 0), vec(0.3, cy, cz, 0), vec(0.5, py, pz, pw)
 
 
-def _exact_case(p_b, p_c):
+def _exact_tail(v, label, axis):
+    """Two confirmed pictures of ``label`` leaning to either side of ``v``: they cancel out, so the group's average
+    direction stays ``v`` exactly. Poor likenesses (leave-one-out about 0.27), so the group's own bar (F5) sits below
+    a picture at 0.5 and the exact cases below can still name one."""
+    lean = np.sqrt(0.84) * np.eye(DIM)[axis]
+    return [Item(f"t{label}{k}", True, None, label, 0.4 * v + s * lean, None) for k, s in enumerate((1, -1))]
+
+
+def _exact_case(p_b, p_c, tails="A"):
     """Exact vectors, no noise, so the rounds can be followed by hand. Cosines: a.b = a.c = 0.3, b.c = 0.8, and the
     picture p, weak name A, has p.a = 0.5, p.b = p_b, p.c = p_c. Six copies each of a, b, c; fmr 0.3 makes the
-    floors A 0.3, B 0.8, C 0.8."""
+    floors A 0.3, B 0.8, C 0.8. ``tails``: the groups that also hold two poor confirmed pictures (_exact_tail)."""
     a, b, c, p = _exact_vectors(p_b, p_c)
     items = [Item(f"{n}{k}", True, n.upper(), None, v, None) for n, v in (("a", a), ("b", b), ("c", c))
              for k in range(6)]
     items.append(Item("p", True, "A", None, p, None))
+    items += [i for k, (label, v) in enumerate((("A", a), ("B", b), ("C", c))) if label in tails
+              for i in _exact_tail(v, label, 5 + k)]
     return regroup(items, Params(fmr=0.3, min_impostors=10))
 
 
@@ -803,15 +836,15 @@ def test_cleaning_judges_every_candidate_every_round_so_a_removed_picture_can_re
     # round 1 removes p from A (B fits it better, 0.6 against 0.5); in round 2 it clears A's floor (0.3) and nobody
     # else's (B and C: 0.8), so it is a member again
     res = _exact_case(0.6, 0.6)
-    assert (res.face_groups["A"].n_weak, res.face_groups["A"].n_members) == (7, 7)
+    assert (res.face_groups["A"].n_weak, res.face_groups["A"].n_members) == (7, 9)  # 6 copies, p, the two tail pictures
     # it clears only A's bar, but B is nearer (0.6 against 0.5): no name. Cleaning is not touched by that guard.
     assert res.disputes == () and (res.names["p"].person, res.names["p"].reason) == (None, "not_nearest")
 
 
 def test_a_removed_picture_that_clears_another_groups_floor_too_stays_out():
     # p.b = 0.9 now clears B's floor (0.8) as well as A's: two floors, so no membership
-    res = _exact_case(0.9, 0.75)
-    assert (res.face_groups["A"].n_weak, res.face_groups["A"].n_members) == (7, 6)
+    res = _exact_case(0.9, 0.75, tails="AB")  # B's tail puts B's own bar below p's 0.9: p clears both names' bars
+    assert (res.face_groups["A"].n_weak, res.face_groups["A"].n_members) == (7, 8)
     assert res.names["p"].reason == "ambiguous" and res.names["p"].others == ("B", "A")
 
 
@@ -836,11 +869,15 @@ def test_cleaning_stops_and_reports_how_many_rounds_it_took():
 def _hard_items(q_h=1.0):
     """Exact vectors, no noise, so every floor can be worked out by hand. A: 12 copies of a (quality 10), B: 6 copies
     of b (quality 1, hard), C: 12 copies of c (quality 10), and one probe h with no name, quality ``q_h``.
-    Scores against A's group: b 0.6, c 0.3, h 0.5. So A's impostors are 12 easy at 0.3 and 6 hard at 0.6."""
+    Scores against A's group: b 0.6, c 0.3, h 0.5. So A's impostors are 12 easy at 0.3 and 6 hard at 0.6.
+    A also holds two confirmed pictures that lean to either side of ``a`` (they cancel out: A's average is still ``a``
+    exactly). They are poor likenesses (leave-one-out about 0.33), so A's own bar (F5) sits below h's 0.5."""
     vec = lambda *v: np.concatenate([v, np.zeros(DIM - len(v))])  # noqa: E731
     a, b = vec(1), vec(0.6, 0.8)
     c, h = vec(0.3, 0, np.sqrt(0.91)), vec(0.5, 0, 0, np.sqrt(0.75))
     items = [Item(f"a{k:02d}", True, "A", None, a, None, 10.0) for k in range(12)]
+    items += [Item(f"t{k}", True, None, "A", vec(0.4) + sign * np.sqrt(0.84) * np.eye(DIM)[5], None, 10.0)
+              for k, sign in enumerate((1, -1))]
     items += [Item(f"b{k:02d}", True, "B", None, b, None, 1.0) for k in range(6)]
     items += [Item(f"c{k:02d}", True, "C", None, c, None, 10.0) for k in range(12)]
     items.append(Item("h", True, None, None, h, None, q_h))
@@ -939,7 +976,7 @@ def test_a_pile_chosen_by_two_peoples_confirmed_pictures_is_dissolved():
     # the pile's pictures are in the pool and are named by those two groups: right, and none of them wrong
     mine, theirs = m.ids["Xa"] + m.ids["Ya"], m.ids["Xb"] + m.ids["Yb"]
     got_a, got_b = named(res, mine), named(res, theirs)
-    assert got_a.count("A") >= 55 and got_b.count("B") >= 55  # statistical: a fresh picture may clear two floors
+    assert got_a.count("A") >= 50 and got_b.count("B") >= 50  # statistical: two groups of 20, so the own bars are rough
     assert "B" not in got_a and "A" not in got_b
     assert res.refuted == () and res.displaced == ()
 
@@ -962,9 +999,10 @@ def test_a_person_inside_a_disputed_set_gets_a_group_of_their_own_and_leaves_the
     assert res.face_groups["A|B"].n_anchor == 0  # the anchors are never members of a disputed set
     own = res.face_groups["A"]  # a disputed set that contains the name does not count as their group
     assert (own.anchor_seeded, own.n_anchor, own.n_members) == (True, 20, 20)
-    assert named(res, m.ids["uE"]) == ["A"] * 6
+    mostly(res, m.ids["uE"], "A")
     assert res.dissolved == () and [(a, b) for a, b, _, _ in res.disputes] == [("A", "B")]
-    assert set(reasons(res, m.ids["a"] + m.ids["b"])) == {"disputed"}
+    got = reasons(res, m.ids["a"] + m.ids["b"])
+    assert set(got) <= {"disputed", "below_floor"} and got.count("disputed") >= 110  # the set's lowest few: no claim
 
 
 def test_a_person_without_enough_anchors_inside_a_disputed_set_has_anchors_in_no_group():
@@ -1033,23 +1071,25 @@ def test_the_guard_changes_the_name_but_not_who_is_a_member():
     assert (p.person, p.reason, p.others) == (None, "not_nearest", ("A", "B"))
     assert p.score == pytest.approx(0.5) and p.floor < 0.5  # the cleared group's: p clears A's bar
     # cleaning still keeps p in A (it clears A's bar and nobody else's in round 2): 6 copies + p
-    assert [res.face_groups[k].n_members for k in "ABC"] == [7, 6, 6]
+    assert [res.face_groups[k].n_members for k in "ABC"] == [9, 6, 6]  # 6 copies + p + the tail
 
 
 def test_a_picture_that_nobody_else_is_nearer_to_is_named_in_the_same_world():
     res = _exact_case(0.35, 0.2)  # p.a = 0.5 is its highest score
     assert (res.names["p"].person, res.names["p"].reason) == ("A", "named")
-    assert [res.face_groups[k].n_members for k in "ABC"] == [7, 6, 6]
+    assert [res.face_groups[k].n_members for k in "ABC"] == [9, 6, 6]
 
 
 def _exact_with_clothes(p_b, p_c, clothes_of_p):
     """The exact face case, every copy also with a clothes vector (e0, e1, e2 of an 8-dim space) and p with
-    ``clothes_of_p`` (an index): clothes bars are all 0, so p's clothes name whoever it wears."""
+    ``clothes_of_p`` (an index): clothes bars are all 0, so p's clothes name whoever it wears. Every group has its tail
+    (_exact_tail): without one the copies score exactly their group's own bar, are not named, and give no examples."""
     a, b, c, p = _exact_vectors(p_b, p_c)
     eye = np.eye(8)
     items = [Item(f"{n}{k}", True, n.upper(), None, v, eye[i])
              for i, (n, v) in enumerate((("a", a), ("b", b), ("c", c))) for k in range(6)]
     items.append(Item("p", True, "A", None, p, eye[clothes_of_p]))
+    items += [i for k, (label, v) in enumerate((("A", a), ("B", b), ("C", c))) for i in _exact_tail(v, label, 5 + k)]
     return regroup(items, Params(fmr=0.3, min_impostors=10))
 
 
@@ -1094,3 +1134,249 @@ def test_a_face_that_cleared_no_bar_points_at_its_nearest_group_and_clothes_poin
     assert verdict([0.5, 0.6], [0.9, 0.9], [("X", "Y"), ("B",)]).others == ("B",)
     by_clothes = _verdict("x", np.array([0.5, 0.6]), [0.7, 0.8], [True, True], AB, "body")
     assert (by_clothes.reason, by_clothes.others) == ("below_floor", ())  # clothes keep no pointer
+
+
+# 17. the own bar: no forced names (owner 2026-12-21) ----------------------------------------------------------------
+#
+# Exact worlds. A picture of a person sits at cosine ``c`` from that person's axis and the rest of it on a noise axis of
+# its own, so two people share nothing (every impostor score is exactly 0 and every floor is 0) and the leave-one-out
+# score of a member can be worked out with plain arithmetic (_own_loo). The floor is then no obstacle and the own bar
+# alone decides what is named.
+
+CS_A = [0.95, 0.93, 0.91, 0.89, 0.87, 0.85, 0.83, 0.81, 0.79, 0.77]
+OWNP = Params(min_impostors=5)  # groups of 10: every group has 20 impostor scores
+
+
+class _OwnWorld:
+    def __init__(self):
+        self.items, self.k = [], 10  # axes 0, 1, 2 are the people; axes from 10 up are one noise axis per picture
+
+    def add(self, tag, axis, cs, *, weak=None, anchor=None, quality=None, also=None):
+        """Pictures at the cosines ``cs`` from person axis ``axis``; ``also`` adds a fixed share of other axes."""
+        sids = []
+        for j, c in enumerate(cs):
+            v = np.zeros(DIM)
+            v[axis] = c
+            for ax, x in (also or {}).items():
+                v[ax] = x
+            v[self.k] = np.sqrt(1 - sum(x * x for x in v[:10]))
+            self.k += 1
+            q = quality[j] if isinstance(quality, list) else quality
+            self.items.append(Item(f"{tag}{j:02d}", True, weak, anchor, v, None, q))
+            sids.append(f"{tag}{j:02d}")
+        return sids
+
+
+def _own_loo(cs):
+    """Each picture's score against the others' centroid: c_i * S / sqrt(S**2 + sum of the others' s_j**2), with S the
+    others' sum of c_j (the noise axes are all different, so they add up in squares)."""
+    cs = np.asarray(cs, float)
+    s2 = 1 - cs**2
+    S, N = cs.sum() - cs, s2.sum() - s2
+    return cs * S / np.sqrt(S**2 + N)
+
+
+def _own_probe(c, cs):
+    """The score of a new picture at cosine c against the centroid of the whole group ``cs``."""
+    cs = np.asarray(cs, float)
+    return float(c * cs.sum() / np.sqrt(cs.sum() ** 2 + (1 - cs**2).sum()))
+
+
+def _own_bar(cs, share=0.05):
+    return float(np.quantile(_own_loo(cs), share))
+
+
+def _own_abc(cs_a=CS_A):
+    """A with the spread ``cs_a`` (board name A), B and C: 10 tight pictures each."""
+    w = _OwnWorld()
+    if cs_a:
+        w.add("a", 0, cs_a, weak="A")
+    w.add("b", 1, [0.9] * 10, weak="B")
+    w.add("c", 2, [0.9] * 10, weak="C")
+    return w
+
+
+def test_a_face_that_clears_the_impostor_floor_but_not_the_own_bar_is_not_named():
+    w = _own_abc()
+    w.add("lo", 0, [0.5])  # looks somewhat like A, and like nobody else
+    own = _own_bar(CS_A)
+    assert 0 < _own_probe(0.5, CS_A) < own  # above A's floor (0: nobody else looks like A), below A's own pictures
+    res = regroup(w.items, OWNP)
+    a = res.face_groups["A"]
+    assert a.floor == pytest.approx(0, abs=1e-9) and a.n_members == 10
+    n = res.names["lo00"]
+    assert (n.person, n.reason, n.others) == (None, "below_floor", ("A",))  # where it points, as any unnamed face
+    assert n.floor == pytest.approx(own) and n.score == pytest.approx(_own_probe(0.5, CS_A))
+
+
+def test_a_new_picture_that_looks_like_the_person_the_way_their_own_pictures_do_is_still_named():
+    w = _own_abc()
+    w.add("hi", 0, [0.92])
+    own = _own_bar(CS_A)
+    assert _own_probe(0.92, CS_A) > own
+    n = regroup(w.items, OWNP).names["hi00"]
+    assert (n.person, n.via, n.reason) == ("A", "face", "named")
+    assert n.floor == pytest.approx(own)  # the name was judged by the own bar, not by the floor of 0
+
+
+def test_the_own_bar_never_lowers_a_bar_where_the_impostor_floor_is_higher_the_floor_is_the_naming_bar():
+    w = _OwnWorld()
+    cs = [0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.5, 0.45]  # A's confirmed pictures: some of them poor
+    w.add("a", 0, cs, anchor="A")  # an anchor is never cleaned out, however low it scores
+    for tag, axis in (("b", 1), ("c", 2)):  # B and C look partly like A: every one of them scores 0.6 * (A's pull)
+        w.add(tag, axis, [0.7] * 10, weak=tag.upper(), also={0: 0.6})
+    w.add("mid", 0, [0.55])
+    w.add("hi", 0, [0.8])
+    res = regroup(w.items, OWNP)
+    a = res.face_groups["A"]
+    impostor = 0.6 * _own_probe(1.0, cs)
+    assert a.own_bar == pytest.approx(_own_bar(cs)) and a.floor == pytest.approx(impostor)
+    assert a.own_bar < a.floor  # the own bar sits below the floor here
+    assert (a.anchor_seeded, a.n_members) == (True, 10)
+    mid = res.names["mid00"]  # above the own bar (0.45), below the floor (0.57): not named
+    assert _own_bar(cs) < _own_probe(0.55, cs) < impostor
+    assert (mid.person, mid.reason) == (None, "below_floor") and mid.floor == pytest.approx(impostor)
+    hi = res.names["hi00"]
+    assert (hi.person, hi.reason) == ("A", "named") and hi.floor == pytest.approx(impostor)
+
+
+def _own_classes():
+    """A with 8 easy pictures (quality 10) and 6 hard ones (quality 1, a worse likeness); B and C easy."""
+    ce, ch = [0.95, 0.93, 0.91, 0.89, 0.87, 0.85, 0.83, 0.81], [0.7, 0.66, 0.62, 0.58, 0.54, 0.5]
+    w = _OwnWorld()
+    w.add("a", 0, ce, weak="A", quality=10.0)
+    w.add("h", 0, ch, weak="A", quality=1.0)
+    w.add("b", 1, [0.9] * 10, weak="B", quality=10.0)
+    w.add("c", 2, [0.9] * 10, weak="C", quality=10.0)
+    return w, ce + ch
+
+
+def test_a_hard_picture_is_judged_by_the_hard_own_bar_and_an_easy_one_by_the_easy_own_bar():
+    w, cs = _own_classes()
+    w.add("ph", 0, [0.65], quality=1.0)  # hard, a likeness of 0.63
+    w.add("pe", 0, [0.65], quality=10.0)  # easy, the same likeness
+    w.add("pl", 0, [0.45], quality=1.0)  # hard and worse than A's hardest own pictures
+    w.add("pg", 0, [0.9], quality=10.0)  # easy and as good as A's easy ones
+    loo = _own_loo(cs)
+    own_e, own_h = float(np.quantile(loo[:8], 0.05)), float(np.quantile(loo[8:], 0.05))
+    assert _own_probe(0.45, cs) < own_h < _own_probe(0.65, cs) < own_e < _own_probe(0.9, cs)
+    res = regroup(w.items, OWNP)
+    assert [res.names[s].person for s in ("ph00", "pe00", "pl00", "pg00")] == ["A", None, None, "A"]
+    assert res.names["ph00"].floor == pytest.approx(own_h) and res.names["pe00"].floor == pytest.approx(own_e)
+    assert res.names["pl00"].floor == pytest.approx(own_h) and res.names["pl00"].reason == "below_floor"
+    a = res.face_groups["A"]
+    assert (a.own_bar, a.own_bar_hard) == (pytest.approx(own_e), pytest.approx(own_h)) and a.n_members == 14
+
+
+def test_a_class_with_fewer_than_min_core_members_uses_the_whole_groups_pictures_for_its_own_bar():
+    ce, ch = [0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55], [0.9, 0.88, 0.86]  # 3 hard members < min_core = 5
+    w = _OwnWorld()
+    w.add("a", 0, ce, weak="A", quality=10.0)
+    w.add("h", 0, ch, weak="A", quality=1.0)
+    w.add("b", 1, [0.9] * 10, weak="B", quality=10.0)
+    w.add("c", 2, [0.9] * 10, weak="C", quality=10.0)
+    w.add("ph", 0, [0.7], quality=1.0)
+    loo = _own_loo(ce + ch)
+    whole, alone = float(np.quantile(loo, 0.05)), float(np.quantile(loo[9:], 0.05))
+    assert whole < _own_probe(0.7, ce + ch) < alone  # the three hard members alone would give a bar above the probe
+    res = regroup(w.items, OWNP)
+    n = res.names["ph00"]
+    assert (n.person, n.reason) == ("A", "named") and n.floor == pytest.approx(whole)
+    a = res.face_groups["A"]
+    assert a.own_bar == pytest.approx(float(np.quantile(loo[:9], 0.05))) and a.own_bar_hard == pytest.approx(whole)
+
+
+def test_a_group_of_three_confirmed_pictures_gets_its_own_bar_from_those_three():
+    w = _own_abc(cs_a=None)  # A is made from three confirmed pictures only: min_anchors = 3 keeps it alive (< min_core)
+    cs = [0.6, 0.8, 1.0]  # leave-one-out: 1.08/sqrt(3.6), 1.28/sqrt(3.2), 1.4/sqrt(2.96) = 0.5692, 0.7155, 0.8137
+    w.add("an", 0, cs, anchor="A")
+    w.add("lo", 0, [0.5])  # a likeness of 0.46: above A's floor (0), under the three's own scores
+    w.add("hi", 0, [0.95])  # a likeness of 0.88, like theirs
+    own = 0.5692099788 + 0.1 * (0.7155417528 - 0.5692099788)  # the 5% quantile of three: 0.1 up the lowest two
+    assert _own_bar(cs) == pytest.approx(own, abs=1e-9) and _own_probe(0.5, cs) < own < _own_probe(0.95, cs)
+    res = regroup(w.items, OWNP)
+    a = res.face_groups["A"]
+    assert (a.anchor_seeded, a.active, a.n_members) == (True, True, 3)
+    lo, hi = res.names["lo00"], res.names["hi00"]
+    assert (lo.person, lo.reason, lo.others) == (None, "below_floor", ("A",))
+    assert lo.floor == pytest.approx(own)
+    assert (hi.person, hi.reason) == ("A", "named") and hi.floor == pytest.approx(own)
+    assert a.own_bar == pytest.approx(own) and a.own_bar_hard == pytest.approx(own)  # no hard member: the whole group
+
+
+def test_a_group_with_a_single_member_has_no_own_bar_and_names_nothing():
+    w = _own_abc(cs_a=None)
+    w.add("an", 0, [0.9], anchor="A")  # one confirmed picture: min_anchors = 1 keeps the group active
+    w.add("p", 0, [0.9])  # a clear likeness of that one picture
+    res = regroup(w.items, replace(OWNP, min_anchors=1))
+    a = res.face_groups["A"]
+    assert (a.anchor_seeded, a.active, a.n_members) == (True, True, 1)
+    assert a.floor is not None and (a.own_bar, a.own_bar_hard) == (None, None)  # a floor, but nothing to measure by
+    n = res.names["p00"]  # a group whose own pictures cannot say what "looks like this person" means gives no name
+    assert (n.person, n.reason, n.floor, n.others) == (None, "no_floor", None, ("A",))
+
+
+def test_a_group_without_a_floor_still_names_nothing_whatever_its_own_bar():
+    w = _OwnWorld()
+    cs = CS_A + [0.8, 0.8]
+    w.add("a", 0, cs, weak="A")
+    w.add("b", 1, [0.9] * 6, weak="B")  # A's impostors: B's 6 scores, below min_impostors = 7
+    w.add("p", 0, [0.9])
+    assert _own_probe(0.9, cs) > _own_bar(cs)  # the picture would clear A's own bar
+    res = regroup(w.items, Params(min_impostors=7))
+    a, b = res.face_groups["A"], res.face_groups["B"]
+    assert a.floor is None and b.floor is not None and a.own_bar is not None
+    n = res.names["p00"]
+    assert (n.person, n.reason, n.floor, n.others) == (None, "no_floor", None, ("A",))
+
+
+def test_the_group_report_carries_the_own_bars_and_leaves_the_floors_and_coverage_as_they_were():
+    w = _OwnWorld()
+    w.add("a", 0, [0.6, 0.8, 1.0], weak="A")  # leave-one-out: 1.08/sqrt(3.6), 1.28/sqrt(3.2), 1.4/sqrt(2.96)
+    w.add("b", 1, [0.9] * 10, weak="B")
+    w.add("c", 2, [0.9] * 10, weak="C")
+    res = regroup(w.items, Params(min_core=3, min_impostors=5))
+    a = res.face_groups["A"]
+    by_hand = 0.5692099788 + 0.1 * (0.7155417528 - 0.5692099788)  # the 5% quantile: 0.1 of the way up the lowest two
+    assert by_hand == pytest.approx(0.5838431562, abs=1e-9) and a.own_bar == pytest.approx(by_hand, abs=1e-9)
+    assert a.own_bar_hard == pytest.approx(a.own_bar)  # no hard member: the whole group's bar
+    assert a.floor == pytest.approx(0, abs=1e-9) and a.floor_hard == pytest.approx(0, abs=1e-9)
+    assert a.coverage == 1.0  # against the floor, not the own bar (that would leave the lowest member out)
+
+
+def test_clothes_groups_have_no_own_bar():
+    res = with_clothes().run()
+    assert res.body_groups and all(g.own_bar is None and g.own_bar_hard is None for g in res.body_groups.values())
+    assert all(g.own_bar is not None for g in res.face_groups.values())
+
+
+def test_own_share_is_a_quantile_below_the_middle_and_there_is_no_value_that_turns_it_off():
+    assert Params().own_share == 0.05
+    Params(own_share=0.01), Params(own_share=0.49)
+    for bad in (0, -0.1, 0.5, 1.0, float("nan")):
+        with pytest.raises(ValueError, match="own_share"):
+            Params(own_share=bad)
+
+
+def test_the_same_items_in_any_order_give_the_same_result_with_the_own_bar():
+    w, _ = _own_classes()
+    w.add("lo", 0, [0.5], quality=10.0)
+    w.add("ph", 0, [0.65], quality=1.0)
+    base = regroup(w.items, OWNP)
+    assert base.names["lo00"].person is None and base.names["ph00"].person == "A"  # the own bar is deciding here
+    for seed in (1, 2, 3):
+        shuffled = list(w.items)
+        np.random.default_rng(seed).shuffle(shuffled)
+        assert regroup(shuffled, OWNP) == base
+
+
+def test_cleaning_is_not_judged_by_the_own_bar_only_the_final_names_are():
+    m = Maker(70)
+    loose = dict(a_c=0.5, a_i=0.8, a_n=1.2)
+    for p in "ABC":
+        m.add(p, p, 40, weak=p, weights=loose)
+    m.add("x", "D", 10, weak="A", weights=STRANGER)  # strangers under A's name: cleaning takes them out
+    res = m.run()
+    # pinned from the run before the own bar existed: the members of each group after cleaning, and the rounds
+    assert [res.face_groups[p].n_members for p in "ABC"] == [40, 40, 40]
+    assert res.rounds == 4

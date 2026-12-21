@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import csv
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
-from helpers import FACE_ID, basis, near, sighting, write_face_cache
+from helpers import FACE_ID, basis, near, sighting, unit, write_face_cache
 from vbb_reid_server.data import Export, Person
 from vbb_reid_server.pipeline import RefPolicy, Workspace
 from vbb_reid_server.quality import QualityPolicy
@@ -305,85 +305,24 @@ def test_the_earlier_names_come_from_the_nights_before_the_probe_night_only(w):
     assert [n.day for n in out["earlier"].nights] == ["2026-10-19", "2026-10-18", "2026-10-17"]
 
 
-# the visitor rule (#196) ------------------------------------------------------------------------------------------
+# no forced names: a picture the board called a stranger is named like any other (owner 2026-12-21) ---------------
 
 
-def _just_above(x: float) -> float:
-    return float(np.nextafter(x, 1.0))
-
-
-def test_a_face_name_on_a_board_stranger_below_the_bar_gets_no_row_and_is_counted(w):
-    w.add("vis", DAY, 0, board_state="stranger")
-    ws = w.build()
-    base = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))
-    (row,) = base["labels"]
-    score = row.face_sim
-    assert row.via == "face" and 0.0 < score < 1.0 and base["summary"]["withheld_board_stranger"] == 0
-    held = w.night(ws, params=replace(PARAMS, stranger_face_bar=_just_above(score)))
-    assert held["labels"] == [] and held["summary"]["withheld_board_stranger"] == 1 and held["summary"]["rows"] == 0
-
-
-def test_a_face_name_on_a_board_stranger_at_the_bar_gets_a_row(w):
-    w.add("vis", DAY, 0, board_state="stranger")
-    ws = w.build()
-    score = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))["labels"][0].face_sim
-    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=score))
-    assert [l.sighting_id for l in out["labels"]] == ["vis"] and out["summary"]["withheld_board_stranger"] == 0
-
-
-def test_a_face_name_without_a_score_on_a_board_stranger_gets_no_row_even_at_a_zero_bar(w, monkeypatch):
-    import vbb_reid_server.regroup_night as rn
-    w.add("vis", DAY, 0, board_state="stranger")
-    ws = w.build()
-    real = rn.regroup
-
-    def no_score(items, params):  # the sorter's own name for the probe, with its score missing
-        res = real(items, params)
-        res.names["vis"] = replace(res.names["vis"], score=None)
-        return res
-    monkeypatch.setattr(rn, "regroup", no_score)
-    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.0))
-    assert out["labels"] == [] and out["summary"]["withheld_board_stranger"] == 1
-
-
-def test_the_default_stranger_face_bar_is_036():
-    assert Params().stranger_face_bar == 0.36
-
-
-def test_a_face_name_below_the_bar_is_held_on_a_board_stranger_and_kept_on_a_board_uncertain_picture(w):
-    w.add("stranger", DAY, 0, board_state="stranger")
-    w.add("uncertain", DAY, 0, board_state="uncertain")
-    ws = w.build()
-    high = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.99999))  # above every score of this world
-    assert {l.sighting_id for l in high["labels"]} == {"uncertain"}  # the board-uncertain picture is untouched
-    assert high["summary"]["withheld_board_stranger"] == 1
-
-
-def test_a_face_name_on_a_board_uncertain_or_known_picture_keeps_its_row_whatever_the_bar(w):
-    w.add("uncertain", DAY, 0, board_state="uncertain")
-    w.add("known", DAY, 0, board_state="known", board_pid="pB")
-    out = w.night(w.build(), params=replace(PARAMS, stranger_face_bar=0.99999))
-    assert {l.sighting_id for l in out["labels"]} == {"uncertain", "known"}
-    assert out["summary"]["withheld_board_stranger"] == 0
-
-
-def test_a_body_name_on_a_board_stranger_keeps_its_row_whatever_the_bar(w, monkeypatch):
-    for i in range(5):  # five probes of each person, named by the face: they are the clothes examples
-        w.add(f"a{i}", DAY, 0, board_state="known", board_pid="pA")
-        w.add(f"b{i}", DAY, 1, board_state="known", board_pid="pB")
-    w.add("clothes", DAY, 0, face=False, board_state="stranger")  # no face: only the clothes can name it
-    ws = w.build()
-    bodies = {f"a{i}": near(basis(0), 0.05, w.rng) for i in range(5)}
-    bodies.update({f"b{i}": near(basis(1), 0.05, w.rng) for i in range(5)})
-    bodies["clothes"] = near(basis(0), 0.05, w.rng)
-    real = ws.probe_inputs
-    monkeypatch.setattr(ws, "probe_inputs", lambda fac, day: (lambda r: (r[0], bodies, r[2]))(real(fac, day)))
-    out = w.night(ws, params=replace(PARAMS, stranger_face_bar=0.99999))
-    row = {l.sighting_id: l for l in out["labels"]}["clothes"]
-    assert (row.via, row.person_key) == ("body", "pA") and out["summary"]["withheld_board_stranger"] == 0
-
-
-@pytest.mark.parametrize("bar", [1.0, -0.1])
-def test_a_stranger_face_bar_outside_zero_to_one_is_refused(bar):
-    with pytest.raises(ValueError, match="stranger_face_bar"):
-        Params(stranger_face_bar=bar)
+def test_a_picture_the_board_called_a_stranger_is_named_by_the_same_rule_as_any_other(w):
+    clear = basis(0)  # as good a picture of pA as pA's own
+    off = unit(0.5 * basis(0) + np.sqrt(0.75) * basis(7))  # some pA in it, and nothing like pA's own pictures
+    for sid, vec, state in (("s_clear", clear, "stranger"), ("u_clear", clear, "uncertain"),
+                            ("s_off", off, "stranger"), ("u_off", off, "uncertain")):
+        w.add(sid, DAY, 0, face=False, board_state=state)
+        w.faces.setdefault(DAY, []).append((sid, 0, vec, 0.9, 80.0))
+    out = w.night(w.build())
+    names = out["result"].names
+    assert {l.sighting_id for l in out["labels"]} == {"s_clear", "u_clear"}  # a face that clears the naming bar
+    assert names["s_off"].reason == names["u_off"].reason == "below_floor"  # one under the own bar, whatever the board
+    assert names["s_off"].floor == names["u_off"].floor and names["s_off"].score == names["u_off"].score
+    assert not [k for k in out["summary"] if "stranger" in k]  # no counter of a separate rule for them
+    assert not [f.name for f in fields(Params) if "stranger" in f.name]  # and no separate bar
+    groups = out["summary"]["face_groups"]  # the own bars are in the run's record, next to the floors
+    assert set(groups) == {"pA", "pB"}
+    assert all(g["own_bar"] is not None and "own_bar_hard" in g for g in groups.values())
+    json.dumps(out["summary"], allow_nan=False)

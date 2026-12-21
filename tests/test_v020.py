@@ -332,8 +332,10 @@ def _night(tmp_path, *, reject=None):
                                                          human_state="stranger"),
                  _probe("q3", ms(2026, 10, 20, 11))]
     nobody = -(basis(0) + basis(1)) / np.sqrt(2)  # a face unlike both people
-    write_face_cache(tmp_path / "emb", "3", DAY, [("q1", 0, near(basis(0), 0.05, rng), 0.9, 80.0),
-                                                  ("q2", 0, near(basis(0), 0.05, rng), 0.9, 80.0),
+    # q1 and q2 are cleaner likenesses of pA (noise 0.02) than pA's own 35 (0.05): a name must also clear pA's own bar,
+    # a low quantile of how pA's own pictures score (the sorter's F5), so a picture as rough as theirs may miss it
+    write_face_cache(tmp_path / "emb", "3", DAY, [("q1", 0, near(basis(0), 0.02, rng), 0.9, 80.0),
+                                                  ("q2", 0, near(basis(0), 0.02, rng), 0.9, 80.0),
                                                   ("q3", 0, near(nobody, 0.05, rng), 0.9, 80.0)])
     return FakeBackend(sightings, refs, ROSTER, reject=reject)
 
