@@ -309,7 +309,7 @@ def cmd_run(args) -> None:
                       out_dir=args.out, models=models, face_id=face_id, body_id=body_id, store=store,
                       tz_name=args.tz, dry_run=args.dry_run, guards=Guards(max_promote_share=args.max_promote_share),
                       keep_crops=args.keep_crops, vet=_vet(args), verify_root=getattr(args, "verify_root", None),
-                      earlier=EarlierPolicy(nights=getattr(args, "earlier_nights", 7),
+                      earlier=EarlierPolicy(nights=getattr(args, "earlier_nights", 0),
                                             test_runs=getattr(args, "earlier_test_runs", False)),
                       strangers_only=getattr(args, "strangers_only", False),
                       stranger_nights=getattr(args, "stranger_nights", 7))
@@ -818,9 +818,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="guard: promotions / sightings above this are reported as a guard failure (the worker never "
                          "activates; activation is on the app host)")
     sp.add_argument("--keep-crops", action="store_true", help="keep the downloaded crops (debugging)")
-    sp.add_argument("--earlier-nights", type=int, default=7,
+    sp.add_argument("--earlier-nights", type=int, default=0,
                     help="top up people with few pictures tonight from the earlier nights' names of the nightly job "
-                         "(look back this many nights; 0 = off)")
+                         "(look back this many nights; default 0 = off: only human-checked pictures are examples)")
     sp.add_argument("--earlier-test-runs", action="store_true",
                     help="also read dry runs as earlier nights (DHW's test line, where every run is a dry run)")
     sp.add_argument("--label-check", nargs="?", const="default", default="default",

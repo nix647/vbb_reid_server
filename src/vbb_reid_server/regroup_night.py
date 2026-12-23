@@ -21,19 +21,6 @@ from .regroup_inputs import EarlierPolicy, earlier_items, usable_faces
 from .vetting import VetPolicy
 
 
-def _staff_name(s, ex, roster) -> str | None:
-    """The name staff gave without anyone confirming it (a ``known`` label without the reviewed mark)."""
-    if s is not None and s.human_state == "known" and not s.human_reviewed:
-        k = ex.key(s.human_person_id)
-        return k if k in roster else None
-    return None
-
-
-def _board_name(s, ex, roster) -> str | None:
-    k = ex.key(s.board_person_id) if s.board_state == "known" and s.board_person_id else None
-    return k if k in roster else None
-
-
 def _human_check(sid, s, ex, roster, trusted, info, cutoff_ms):
     """The human check that existed before the cutoff: ("person", key), ("nobody", None) for an answer that says
     the picture is not one of the roster, or (None, None) when nobody had checked it yet."""
@@ -68,9 +55,10 @@ class _Faces:
 
 def build_items(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: int, ref_policy: RefPolicy,
                 vet: VetPolicy | None = None, trusted=None):
-    """The sorter's items for the night: every probe (anchor, weak name, face, body) and the earlier confirmed pictures
-    of the facility inside the reference window. -> (items, nobody) where ``nobody`` holds the probes a human answered
-    "not on the list" (they get no machine row)."""
+    """The sorter's items for the night: every probe (anchor, face, body) and the earlier confirmed pictures of the
+    facility inside the reference window. No item gets a weak name: the board's name and a staff name without the
+    reviewed mark were checked by nobody, so only human-checked pictures are examples. -> (items, nobody) where
+    ``nobody`` holds the probes a human answered "not on the list" (they get no machine row)."""
     ex, vet = ws.export, vet or VetPolicy()
     roster = ex.roster(facility)
     info = getattr(trusted, "info", {})
@@ -84,31 +72,30 @@ def build_items(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: int,
         kind, anchor = _human_check(s.sighting_id, s, ex, roster, trusted, info, label_cutoff_ms)
         if kind == "nobody":
             nobody.add(s.sighting_id)
-        weak = _staff_name(s, ex, roster) or _board_name(s, ex, roster)
         face = tonight.get(s.sighting_id)
-        items.append(Item(s.sighting_id, True, weak, anchor, None if face is None else face[0],
+        items.append(Item(s.sighting_id, True, None, anchor, None if face is None else face[0],
                           body.get(s.sighting_id), None if face is None else face[1]))
     # earlier confirmed pictures: the export's references and the answers found through Trusted.info
     start = (date.fromisoformat(day) - timedelta(days=ref_policy.window_days)).isoformat()
     seen = {s.sighting_id for s in probes}
-    earlier: dict[str, tuple[str, str, str | None]] = {}  # sid -> (day, anchor, weak)
+    earlier: dict[str, tuple[str, str]] = {}  # sid -> (day, anchor)
     for s in ex.sightings:
         if s.sighting_id in seen or s.facility_id != facility or not start <= s.day < day:
             continue
         kind, anchor = _human_check(s.sighting_id, s, ex, roster, trusted, info, label_cutoff_ms)
         if kind == "person":
-            earlier[s.sighting_id] = (s.day, anchor, _staff_name(s, ex, roster))
+            earlier[s.sighting_id] = (s.day, anchor)
     for sid in sorted(trusted or ()):
         inf = info.get(sid)
         if sid in seen or sid in earlier or inf is None or inf[0] != facility or not start <= inf[1] < day:
             continue
         kind, anchor = _human_check(sid, None, ex, roster, trusted, info, label_cutoff_ms)
         if kind == "person":
-            earlier[sid] = (inf[1], anchor, None)
-    for sid, (d, anchor, weak) in sorted(earlier.items()):
+            earlier[sid] = (inf[1], anchor)
+    for sid, (d, anchor) in sorted(earlier.items()):
         face = faces.night(d).get(sid)
         if face is not None:
-            items.append(Item(sid, False, weak, anchor, face[0], None, face[1]))
+            items.append(Item(sid, False, None, anchor, face[0], None, face[1]))
     return items, nobody
 
 

@@ -37,11 +37,28 @@ Once the sorter is the nightly job (plan decision 38), those are its own earlier
 names: re-judged every night, never above a human, and a person whose machine names disagree with human answers
 is not topped up (E5).
 
+**Changed 2026-12-23 (#223, plan decision 49): only pictures a human checked are examples**, the same rule on every
+site. The nightly run no longer hands in the board's names, staff names without the reviewed mark, or its own earlier
+names. Why: a picture the board named wrongly became an example of the wrong person, so the sorter tended to repeat
+the mistake it is there to correct. What follows from it:
+
+- A person's group is their anchors (F3 "Own groups"): with fewer than `min_anchors` checked faces in the reference
+  window they have no group and get no machine name. The "majority vote" for a person without confirmed pictures is
+  no longer used by the run.
+- A site gets machine names only when at least two people have such a group and `min_impostors` checked faces of others
+  stand against each (F5). A site where nobody has checked anything gets none, and so no stranger labels either (that
+  step needs listed people named from the face). The run still finishes.
+- The board's name keeps its other role: it is what a machine name is compared with (`agree` / `relabel` / `promote`),
+  and it stays on every picture the sorter leaves unnamed.
+- The weak-name rules (F1, F2, the votes of F3, E1-E7) stay in the module. They act only when the caller passes weak
+  names, which the run does only with `--earlier-nights N`, N above 0.
+
 ## Terms
 
 - **Item**: one picture (sighting) with what the sort needs.
-- **Weak name**: the name a picture carries now and nobody confirmed: a staff name without the reviewed mark,
-  else the board's name. `None` when it has neither.
+- **Weak name**: a name nobody confirmed that the caller offers as a starting point. Until 2026-12-23 the run passed
+  a staff name without the reviewed mark, else the board's name; now it passes none (plan decision 49), except the
+  job's own earlier names with `--earlier-nights N`.
 - **Anchor**: the person a human confirmed for this very picture (the reviewed mark, or a check-page / correction
   list answer). Final.
 - **Group**: the pictures currently held under one person.
@@ -82,7 +99,7 @@ class Item:
 
 @dataclass(frozen=True)
 class Params:
-    fmr: float = 0.005        # share of a group's impostors allowed above its floor
+    fmr: float = 0.02         # share of a group's impostors allowed above its floor (0.005 until 2026-12-23, see F5)
     min_core: int = 5         # members with a vector a group needs to act
     min_anchors: int = 3      # with this many anchors holding a face, the group starts from them alone
     min_impostors: int = 30   # impostor scores a group needs before it may name anything
@@ -251,6 +268,36 @@ bar it cleared is `not_nearest`: a group too thin for a bar can stop a wrong nam
 `GroupReport.floor` is the easy floor, `floor_hard` the hard one, and `Name.floor` the floor of the picture's own
 class.
 
+**Why `fmr` is 0.02** (2026-12-22, #222; 0.005 before). The floor is measured on the example pictures, so it moves when
+the examples change. With human-checked examples only, 62 of the 64 right face names lost in one DHW room were nearest to
+the right person and stopped by the floor: their score had fallen by 0.040 while the floor had risen by 0.048 (medians).
+Replays of the real sorter, right corrections of the board / wrong names, each checked picture judged with its own answer
+hidden (office-linaro 31 nights, DHW 32):
+
+| | before (all names as examples, 0.005) | checked examples, 0.005 | checked examples, 0.02 |
+|---|---|---|---|
+| office-linaro | 39 / 2 | 39 / 4 | 41 / 2 |
+| DHW, room 73 | 186 / 418 | 142 / 75 | 262 / 121 |
+| DHW, room 74 | 59 / 72 | 38 / 29 | 63 / 56 |
+| DHW stranger labels | 2,642 | 1,955 | 2,857 |
+
+**Room 73's drop in wrong names comes almost entirely from the first 8 nights**, when little had been checked (11-20 to
+11-24: 51-93 checked faces of 3 people; 12-21: 1,757 of 6). Room 73 again, with `fmr` 0.02 alone as a third version:
+
+| | before | `fmr` 0.02 alone | both changes |
+|---|---|---|---|
+| 11-20..11-27 | 37 / 305 | 93 / 416 | 57 / 14 |
+| 11-28..12-21 (24 nights) | 149 / 113 | 278 / 179 | 205 / 107 |
+| the same 24 nights, app corrections only | 149 / 36 | 278 / 112 | 205 / 62 |
+
+So with many checked pictures the two changes give more right corrections, and no fewer wrong names; with few, they keep
+the board's mistakes out. The bar alone nets the same on the later nights, with more wrong names, and fails on the first
+ones.
+
+0.02 was the most cautious of the five values tried (0.005, 0.01, 0.02, 0.05, 0.10) at which no room lost right
+corrections. It was chosen on these same nights; split into every other night, room 73 was better on both halves. **The
+examples and `fmr` must be changed and replayed together.** The clothes floors (B3) use the same value.
+
 **The own bar** (owner 2026-12-21: "It is WRONG to force every sighting to only registered persons, it is not a feature
 to be turned on or off."). A floor is set from how the *other* listed people score, so on its own it only says "more
 like this person than the other listed people are". With four listed people, a visitor who looks a little like one of
@@ -350,7 +397,7 @@ face names; a visitor who never shows a clear face and dresses like a listed per
 of them; 2 of 2 among your answers were right, and the 33 the nightly job had also named were named alike. Every
 ambiguous one that clothes named, they named among the face's own choices. The same check found the clothes bars
 sound on the pictures they judge: faceless pictures of other people cleared a bar 2 times in 936, judged by where
-the nightly job and the board agree, and 1 time in 136 among the answered ones, near the `fmr` of 0.005. At DHW
+the nightly job and the board agree, and 1 time in 136 among the answered ones, near the `fmr` of that time, 0.005. At DHW
 every clothes bar is above 1, so clothes name nobody there: staff look alike in clothes.)
 
 ## Reasons
@@ -370,6 +417,10 @@ probe with neither a usable face nor a usable body).
 - The result does not depend on the order of `items`.
 
 ## Earlier nights (item 122)
+
+**Off by default since 2026-12-23** (`EarlierPolicy.nights` 0, plan decision 49): these are names no human checked. The
+quiet-night problem below is met by the confirmed pictures of the whole reference window, which are in the work set every
+night. The option stays for experiments; it has not been measured together with the rule above.
 
 **Why.** A quiet night leaves the sorter silent. A bar needs at least `min_impostors` pictures of *other* people,
 and on office-linaro 2026-11-15 (62 pictures) one person was nearly alone: their bar could not be set, the faces
@@ -394,7 +445,7 @@ pulled from the backend.
 ```python
 @dataclass(frozen=True)
 class EarlierPolicy:
-    nights: int = 7                       # look back this many nights before the probe night; 0 = off
+    nights: int = 0                       # look back this many nights before the probe night; 0 = off
     top_up: int = 30                      # a person with fewer pictures than this tonight is topped up to it
     namers: tuple[str, ...] = ("decide", "regroup")  # whose label files may be read (E6)
     test_runs: bool = False               # E1: also read dry runs (DHW's test line, W5)
@@ -508,8 +559,8 @@ activated, as now.
     correction-list answer (`trusted`, saved before the cutoff per `Trusted.info`) naming a person on the roster;
     otherwise a staff `known` label with the reviewed mark, `corrected_ts` before the cutoff, person on the roster.
     An answer of "not on the list" gives no anchor, and that picture gets no machine row.
-  - **Weak name** of a probe without an anchor: a staff `known` label without the reviewed mark (person on the
-    roster), else the board's `known` name (on the roster), else none.
+  - **Weak name**: none, for every probe and every earlier confirmed picture (plan decision 49). A staff `known` label
+    without the reviewed mark and the board's `known` name are not examples.
   - **Earlier confirmed pictures**: sightings of the facility before `day`, within `ref_policy.window_days`, with an
     anchor by the same rule (the export's references, and answers found through `Trusted.info`); face from their own
     night's table; not probes, no body.
@@ -544,7 +595,9 @@ activated, as now.
   facility 5, root `/vmdata/vbb_eval/vbb_run_f5`, token `~/.config/vbb_reid_server/worker_f5.token`, the same point
   and models files as office-linaro; 01:30 Taiwan; `refs.json` built once with `verify-refs` for facility 5; its page
   server on port 8771, loopback only. Installing the line and the page server is the owner's call.
-- **W6. `run` options.** `--earlier-nights N` (default 7, 0 = off) and `--earlier-test-runs`.
+- **W6. `run` options.** `--earlier-nights N` (default 0 = off, plan decision 49) and `--earlier-test-runs`, which also
+  tells the stranger step to read dry runs as earlier nights: DHW needs it whatever N is. With N = 0 the run pulls no
+  earlier night itself, and the stranger step pulls the nights of its own window.
 - **W7. Reference pictures for a check page from the backend** (DHW has no offline export and no one-at-a-time
   answers). `verify-refs --from-backend` (with `--backend`, `--token-file`, `--facility`, `--day`, `--emb`,
   `--face-model`, `--per-person`, `--out`) builds `refs.json` from `export_from_backend` over the reference window:

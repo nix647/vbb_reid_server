@@ -1,8 +1,9 @@
 """Nightly regroup: sort the pictures inside each named person (docs/DESIGN_nightly_regroup.md).
 
-Starting from the board's names (and any human confirmation), clean each person's group so it holds one person, then
-give every picture of the night a name only when it clearly fits exactly one group. Pure numpy: no I/O, no randomness,
-the same pictures in any order give the same answer, and nothing here reads an earlier night's output.
+Starting from the pictures a human confirmed (plus any weak names the caller passes), clean each person's group so it
+holds one person, then give every picture of the night a name only when it clearly fits exactly one group. Pure numpy:
+no I/O, no randomness, the same pictures in any order give the same answer, and nothing here reads an earlier night's
+output.
 """
 
 from __future__ import annotations
@@ -31,7 +32,9 @@ class Item:
 
 @dataclass(frozen=True)
 class Params:
-    fmr: float = 0.005  # share of a group's impostors allowed above its floor
+    # share of a group's impostors allowed above its floor. The bar is measured on the example pictures, so it moves
+    # with them: 0.02 goes with human-checked examples only (replayed 2026-12-22 on both sites, plan decision 49)
+    fmr: float = 0.02
     min_core: int = 5  # members with a vector a group needs to act
     min_anchors: int = 3  # anchors that make a group of a person without one, and keep it alive
     min_impostors: int = 30  # impostor scores a group needs before it may name anything
@@ -267,6 +270,8 @@ def _face_step(faces: list[Item], p: Params):
     is_anchor = np.array([r.anchor is not None for r in faces])
     weak = [r.weak if r.anchor is None else None for r in faces]  # F1: an anchored picture forms no weak group
     names = sorted({w for w in weak if w is not None} | {r.anchor for r in faces if r.anchor is not None})
+    if not names:  # no picture carries a name, confirmed or weak: there is nobody to compare a face with
+        return ({r.sid: Name(r.sid, None, None, None, None, "no_groups", ()) for r in faces}, {}, (), (), (), (), 0, {})
     wid = {q: i for i, q in enumerate(names)}
     wheld = np.array([wid[w] if w is not None else -1 for w in weak])
     wactive = np.bincount(wheld[wheld >= 0], minlength=len(names)) >= p.min_core

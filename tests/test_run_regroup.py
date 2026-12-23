@@ -15,8 +15,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from helpers import basis, near, write_face_cache
-from test_v020 import DAY, NOW, TOKEN, _night, _run, ms
+from test_v020 import DAY, NOW, ROSTER, TOKEN, FakeBackend, _night, _probe, _run, ms
 from vbb_reid_server.cli import build_parser, cmd_run
+from vbb_reid_server.regroup import Params
 from vbb_reid_server.regroup_inputs import EarlierPolicy
 from vbb_reid_server.run import Guards, guard_failures
 from vbb_reid_server.shadow import LABEL_FIELDS
@@ -74,10 +75,15 @@ def test_the_local_files_keep_their_columns_and_the_overlay_decision(tmp_path):
 def test_the_earlier_nights_are_pulled_for_their_overlays(tmp_path):
     fake = _night(tmp_path)
     _run(tmp_path, fake)
-    assert pulled_days(fake) == [f"2026-10-{d}" for d in range(13, 21)]  # the probe night and the 7 nights before
+    assert pulled_days(fake) == [DAY]  # by default no earlier night is read: only human-checked pictures are examples
     fake = _night(tmp_path)
-    _run(tmp_path, fake, earlier=EarlierPolicy(nights=0))
-    assert pulled_days(fake) == [DAY]
+    _run(tmp_path, fake, earlier=EarlierPolicy(nights=7))
+    assert pulled_days(fake) == [f"2026-10-{d}" for d in range(13, 21)]  # the probe night and the 7 nights before
+
+
+def test_only_checked_pictures_are_examples_by_default_and_the_bar_goes_with_that():
+    assert EarlierPolicy().nights == 0
+    assert Params().fmr == 0.02
 
 
 def test_a_night_whose_pull_failed_is_left_out_of_the_look_back(tmp_path):
@@ -90,7 +96,7 @@ def test_a_night_whose_pull_failed_is_left_out_of_the_look_back(tmp_path):
             raise Refused("backend busy")
         return real(p)
     fake._worker_sightings_pull = pull
-    out = _run(tmp_path, fake)
+    out = _run(tmp_path, fake, earlier=EarlierPolicy(nights=7))
     nights = {n["day"]: n["status"] for n in out["regroup"]["earlier"]["nights"]}
     assert nights[PRIOR] == "no_overlays" and nights["2026-10-18"] == "no_run"
     assert fake.runs[out["run_id"]]["status"] == "done"  # one failed pull does not fail the run
@@ -109,7 +115,7 @@ def test_the_earlier_nights_names_top_up_a_thin_person_in_the_run(tmp_path):
         w.writerows([[f"e{i}", "known", "face", "pA"] for i in range(5)])
     write_face_cache(tmp_path / "emb", "3", PRIOR,
                      [(f"e{i}", 0, near(basis(0), 0.05, rng), 0.9, 80.0) for i in range(5)])
-    out = _run(tmp_path, fake, earlier=EarlierPolicy(top_up=40))  # pA has 35 confirmed pictures: thin at 40
+    out = _run(tmp_path, fake, earlier=EarlierPolicy(nights=7, top_up=40))  # pA has 35 confirmed pictures: thin at 40
     rep = out["regroup"]["earlier"]
     assert rep["added"] == {"pA": 5} and rep["nights"][0]["status"] == "used"
     assert fake.runs[out["run_id"]]["counts"]["earlier_added"] == 5
@@ -130,6 +136,20 @@ def test_the_guards_still_fire_and_the_thin_references_guard_is_gone(tmp_path):
     fake = _night(tmp_path)
     out = _run(tmp_path, fake)
     assert out["guard_failures"] == [], "no 'named person below N references' any more: the sorter has no references"
+
+
+def test_a_run_on_a_site_where_nobody_checked_anything_finishes_and_pushes_no_names(tmp_path):
+    rng = np.random.default_rng(2)
+    sids = [f"q{i}" for i in range(30)]  # the board named every picture, and no human has looked at any
+    fake = FakeBackend([_probe(s, ms(2026, 10, 20, 9) + i * 1000, board_state="known", board_person_id="pA")
+                        for i, s in enumerate(sids)], [], ROSTER)
+    write_face_cache(tmp_path / "emb", "3", DAY, [(s, 0, near(basis(0), 0.05, rng), 0.9, 80.0) for s in sids])
+    out = _run(tmp_path, fake)
+    run = fake.runs[out["run_id"]]
+    assert run["status"] == "done" and run["counts"]["labels"] == 0 and not fake.labels
+    assert "worker/labels/push" not in fake.paths()
+    assert out["guard_failures"] == ["no labels from 30 sightings"]  # the guard as it is: the night is reported
+    assert out["regroup"]["reasons"] == {"no_groups": 30}
 
 
 # W4: the check page -----------------------------------------------------------------------------------------------
@@ -210,7 +230,7 @@ def _captured(tmp_path, monkeypatch, **kw):
 
 
 def test_the_run_options_set_the_earlier_nights_policy(tmp_path, monkeypatch):
-    assert _captured(tmp_path, monkeypatch) == EarlierPolicy(nights=7, test_runs=False)  # no options: the defaults
+    assert _captured(tmp_path, monkeypatch) == EarlierPolicy(nights=0, test_runs=False)  # no options: the defaults
     got = _captured(tmp_path, monkeypatch, earlier_nights=3, earlier_test_runs=True)
     assert (got.nights, got.test_runs) == (3, True)
     assert _captured(tmp_path, monkeypatch, earlier_nights=0).nights == 0
@@ -245,7 +265,7 @@ def test_the_parser_knows_the_new_options():
     base = ["run", "--backend", "b", "--token-file", "t", "--facility", "3", "--point", "p", "--emb", "e",
             "--cdn-cache", "c", "--out", "o"]
     a = p.parse_args(base)
-    assert (a.earlier_nights, a.earlier_test_runs) == (7, False)
+    assert (a.earlier_nights, a.earlier_test_runs) == (0, False)
     a = p.parse_args(base + ["--earlier-nights", "0", "--earlier-test-runs"])
     assert (a.earlier_nights, a.earlier_test_runs) == (0, True)
     v = ["verify-build", "--runs", "r", "--refs", "f", "--out", "o", "--facility", "3"]
@@ -504,7 +524,8 @@ def test_a_dry_run_asks_the_stranger_step_not_to_write_and_sends_nothing(tmp_pat
     fake = _night(tmp_path)
     seen = []
     _stranger_night(monkeypatch, rows=[_stranger_row("q3")], seen=seen)
-    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), dry_run=True, strangers_only=True, stranger_nights=3)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path), dry_run=True, strangers_only=True, stranger_nights=3,
+               earlier=EarlierPolicy(nights=7))
     assert not fake.runs and set(fake.paths()) == {"worker/sightings/pull", "worker/references/pull"}
     (facility, day, kw), = seen
     assert (facility, day) == (3, DAY) and kw["write"] is False and kw["nights"] == 3 and kw["test_runs"] is False
@@ -522,6 +543,7 @@ def test_a_real_run_asks_the_stranger_step_to_write_and_passes_the_test_runs_opt
     _run(tmp_path, fake, verify_root=_verify_root(tmp_path), earlier=EarlierPolicy(test_runs=True))
     (_, _, kw), = seen
     assert kw["write"] is True and kw["nights"] == 7 and kw["test_runs"] is True
+    assert kw["pulled"] == {}  # no earlier night for the names: the stranger step pulls its own window
 
 
 def test_without_a_verify_root_the_stranger_step_is_never_called(tmp_path, monkeypatch):

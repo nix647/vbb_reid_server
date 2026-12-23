@@ -1,12 +1,11 @@
 """The production run for one facility-day (Phase B): pull → embed → sort → register → push → finish.
 
-The nightly namer is the sorter (``regroup_night``, plan decision 38): it starts from the board's names and the
-human confirmations that exist when the run starts and names each picture only when it clearly fits one person; a
-machine name that differs from the board's goes out as a name (relation ``relabel``). What differs from the offline
-tools is where the data comes from (the ``/worker/*`` API, ``api.export_from_backend``) and where the labels go
-(the backend, inactive until activated). The local CSV/JSON of every run are written as the offline shadow writes
-them, so a run can be audited and scored with the same tools; ``decide.py`` and ``shadow.decide_night`` stay for
-those offline tools and no longer name anything here.
+The nightly namer is the sorter (``regroup_night``, plan decision 38): it starts from the human confirmations that
+exist when the run starts and names each picture only when it clearly fits one person; a machine name that differs from
+the board's goes out as a name (relation ``relabel``). What differs from the offline tools is where the data comes from
+(the ``/worker/*`` API, ``api.export_from_backend``) and where the labels go (the backend, inactive until activated).
+The local CSV/JSON of every run are written as the offline shadow writes them, so a run can be audited and scored with
+the same tools; ``decide.py`` and ``shadow.decide_night`` stay for those offline tools and no longer name anything here.
 
 Rules this module owns:
 - The human checks are the ones that exist when the run starts (``label_cutoff_ms`` = start time) and, as in

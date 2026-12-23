@@ -100,11 +100,11 @@ def test_an_answer_saved_before_the_cutoff_is_an_anchor_and_one_saved_after_is_n
     items, _ = build_items(ws, FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(),
                            trusted=answers(before=("pA", BEFORE), after=("pA", AFTER)))
     got = by_sid(items)
-    assert (got["before"].anchor, got["before"].weak) == ("pA", "pB")
-    assert (got["after"].anchor, got["after"].weak) == (None, "pB")  # the run did not know that answer yet
+    assert (got["before"].anchor, got["before"].weak) == ("pA", None)
+    assert (got["after"].anchor, got["after"].weak) == (None, None)  # the run did not know that answer yet
 
 
-def test_a_reviewed_staff_label_before_the_cutoff_is_an_anchor_an_unreviewed_one_is_a_weak_name(w):
+def test_a_reviewed_staff_label_before_the_cutoff_is_an_anchor_an_unreviewed_one_is_nothing(w):
     w.add("reviewed", DAY, 0, human_state="known", human_pid="pA", reviewed=True, corrected_ts=BEFORE)
     w.add("late", DAY, 0, human_state="known", human_pid="pA", reviewed=True, corrected_ts=AFTER)
     w.add("unreviewed", DAY, 0, human_state="known", human_pid="pB", corrected_ts=BEFORE)
@@ -112,7 +112,7 @@ def test_a_reviewed_staff_label_before_the_cutoff_is_an_anchor_an_unreviewed_one
     got = by_sid(build_items(w.build(), FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy())[0])
     assert (got["reviewed"].anchor, got["reviewed"].weak) == ("pA", None)
     assert got["late"].anchor is None and got["untimed"].anchor is None
-    assert (got["unreviewed"].anchor, got["unreviewed"].weak) == (None, "pB")
+    assert (got["unreviewed"].anchor, got["unreviewed"].weak) == (None, None)
 
 
 def test_an_answer_of_not_on_the_list_gives_no_anchor_and_no_machine_row(w):
@@ -135,20 +135,56 @@ def test_an_answer_overrules_the_staff_label_it_covers(w):
     assert got["both"].anchor == "pA"
 
 
-# weak names -------------------------------------------------------------------------------------------------------
+# unchecked names --------------------------------------------------------------------------------------------------
 
 
-def test_the_weak_name_is_an_unreviewed_staff_name_else_the_boards_and_only_on_the_roster(w):
-    w.add("staff", DAY, 0, human_state="known", human_pid="pB", board_state="known", board_pid="pA")
+def test_a_name_nobody_checked_is_never_an_example(w):
+    w.add("staff", DAY, 0, human_state="known", human_pid="pB")
     w.add("board", DAY, 0, board_state="known", board_pid="pA")
-    w.add("offroster_staff", DAY, 0, human_state="known", human_pid="pZ", board_state="known", board_pid="pA")
-    w.add("offroster_board", DAY, 0, board_state="known", board_pid="pZ")
-    w.add("stranger_board", DAY, 0, board_state="stranger")
-    got = by_sid(build_items(w.build(), FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy())[0])
-    assert got["staff"].weak == "pB"  # the staff name before the board's
-    assert got["board"].weak == "pA"
-    assert got["offroster_staff"].weak == "pA"  # a staff name off the roster is no name: the board's is next
-    assert got["offroster_board"].weak is None and got["stranger_board"].weak is None
+    w.add("both", DAY, 0, human_state="known", human_pid="pB", board_state="known", board_pid="pA")
+    w.add("old", EARLY, 0, human_state="known", human_pid="pB", board_state="known", board_pid="pB")  # answered below
+    got = by_sid(build_items(w.build(), FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(),
+                             trusted=Trusted({"old": "pA"}, info={"old": (FAC, EARLY, BEFORE)}))[0])
+    for sid in ("staff", "board", "both"):
+        assert got[sid].weak is None and got[sid].anchor is None, sid
+    assert (got["old"].anchor, got["old"].weak) == ("pA", None)  # an earlier picture carries the check alone
+
+
+@pytest.mark.parametrize("unchecked", [dict(board_state="known", board_pid="pC"),
+                                       dict(human_state="known", human_pid="pC")], ids=["board", "unreviewed_staff"])
+def test_a_person_with_only_unchecked_pictures_gets_no_face_group_and_names_nothing(w, unchecked):
+    w.people["pC"] = Person("pC", FAC)
+    for i in range(12):
+        w.add(f"u{i}", DAY, 2, **unchecked)
+    w.add("qa", DAY, 0)
+    w.add("qb", DAY, 1)
+    out = w.night(w.build())
+    assert set(out["summary"]["face_groups"]) == {"pA", "pB"}
+    assert {l.sighting_id: l.person_key for l in out["labels"]} == {"qa": "pA", "qb": "pB"}
+
+
+def test_pictures_of_one_person_under_anothers_board_name_do_not_become_the_others_examples(w):
+    look = unit(basis(0) + 0.3 * basis(5))  # pA tonight: close together, a little off pA's checked pictures
+    for i in range(30):
+        w.add(f"a{i}", DAY, 0, face=False, board_state="known", board_pid="pB")
+        w.faces.setdefault(DAY, []).append((f"a{i}", 0, near(look, 0.01, w.rng), 0.9, 80.0))
+    out = w.night(w.build())
+    group = out["summary"]["face_groups"]["pB"]
+    assert (group["members"], group["anchors"]) == (8, 8)  # pB's checked pictures and nothing else
+    assert len(out["labels"]) > 20  # most clear the naming bar
+    assert {(l.person_key, l.relation) for l in out["labels"]} == {("pA", "relabel")}
+
+
+def test_a_night_where_nobody_checked_anything_names_nothing_and_does_not_raise(w):
+    w.sightings.clear()
+    w.faces.clear()  # a new site: no checked picture on any night
+    for i in range(12):
+        w.add(f"a{i}", DAY, 0, board_state="known", board_pid="pA")
+        w.add(f"b{i}", DAY, 1, board_state="known", board_pid="pB")
+    out = w.night(w.build())
+    assert out["labels"] == [] and out["summary"]["face_groups"] == {} and out["summary"]["rows"] == 0
+    assert out["summary"]["reasons"] == {"no_groups": 24}
+    json.dumps(out["summary"], allow_nan=False)
 
 
 def test_every_probe_is_an_item_with_its_face_norm_and_body(w):

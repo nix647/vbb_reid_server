@@ -27,6 +27,8 @@ NORMAL = dict(a_c=0.5, a_i=0.8, a_n=0.6)
 HARD = dict(a_c=0.8, a_i=0.6, a_n=0.4)  # different people share about 0.55 of raw similarity
 LOOSE = dict(a_c=0.8, a_i=0.6, a_n=1.0)  # a person's own pictures are spread wide: the own bar (F5) sits low
 CLEAR = dict(a_c=0.0, a_i=1.0, a_n=0.05)  # a picture that is almost exactly its ``who`` vector: a clear likeness
+# the bar share the hand-worked counts of the weak-name cases were made with; the default moved to 0.02 (decision 49)
+OLD = Params(fmr=0.005)
 
 
 def _unit(v):
@@ -135,7 +137,7 @@ def test_pictures_of_b_under_the_name_a_come_out_b(weights):
     m.add("x", "B", 18, weak="A", weights=weights)  # 30% of "A" is B
     m.add("b", "B", 60, weak="B", weights=weights)
     m.add("c", "C", 60, weak="C", weights=weights)
-    res = m.run()
+    res = m.run(OLD)
     assert res.disputes == ()
     mostly(res, m.ids["x"], "B")
     mostly(res, m.ids["a"], "A")
@@ -151,7 +153,7 @@ def test_pictures_under_a_name_that_fit_nobody_leave_every_group():
     m.add("j", "D", 18, weak="A", weights=dict(a_c=0.1, a_i=0.9, a_n=0.4))
     m.add("b", "B", 60, weak="B")
     m.add("c", "C", 60, weak="C")
-    res = m.run()
+    res = m.run(OLD)
     assert named(res, m.ids["j"]) == [None] * 18 and reasons(res, m.ids["j"]) == ["below_floor"] * 18
     assert [res.face_groups[p].n_members for p in "ABC"] == [42, 60, 60]  # they sit in no group, A's or anyone's
 
@@ -169,7 +171,7 @@ def test_hard_site_floors_adapt_without_new_parameters():
 
 def test_a_larger_fmr_lowers_the_floor():
     m = three_people(5)
-    strict = m.run().face_groups["A"].floor  # 120 impostors, fmr 0.005: nothing may be above it
+    strict = m.run(Params(fmr=0.005)).face_groups["A"].floor  # 120 impostors, fmr 0.005: nothing may be above it
     loose = m.run(Params(fmr=0.05)).face_groups["A"].floor  # 6 of them may be above it
     assert loose < strict
 
@@ -230,7 +232,7 @@ def test_a_name_whose_person_is_confirmed_in_another_group_is_refuted_and_its_pi
     m.add("b", "A", 60, weak="B")  # ... which is what the name "B" holds
     m.add("a", "D", 60, weak="A", weights=dict(a_c=0.1, a_i=0.9, a_n=0.4))  # and the name "A" holds a third person
     m.add("c", "C", 60, weak="C")
-    res = m.run()
+    res = m.run(OLD)
     assert res.displaced == (("B", "A"),) and res.refuted == ("A",)
     mostly(res, m.ids["b"], "A")  # B's group is A's
     assert named(res, m.ids["a"]) == [None] * 60 and reasons(res, m.ids["a"]) == ["below_floor"] * 60
@@ -317,7 +319,7 @@ def test_anchors_and_the_weak_pictures_of_a_dead_weak_group_can_make_a_group_tog
     m = three_people(46)
     m.add("e", "E", 2, anchor="E")
     m.add("we", "E", 3, weak="E")  # 3 weak pictures < min_core, but 2 + 3 = 5
-    res = m.run()
+    res = m.run(OLD)
     e = res.face_groups["E"]
     assert (e.anchor_seeded, e.n_weak, e.n_anchor, e.n_members) == (True, 3, 2, 5)
 
@@ -340,7 +342,7 @@ def test_an_anchor_is_final_and_its_weak_name_is_ignored():
     m.add("b", "B", 60, weak="B")
     m.add("c", "C", 60, weak="C")
     odd = m.add("odd", "B", 1, weak="B", anchor="A")  # a human said A, the face is B's, the board said B
-    res = m.run()
+    res = m.run(OLD)
     n = res.names[odd[0]]
     assert (n.person, n.via, n.reason) == ("A", "anchor", "anchor")
     # it sits in A only: the weak name B was not used (B's own members are not asserted: this picture is B's face
@@ -430,6 +432,23 @@ def test_unusable_vectors_count_as_absent_without_raising():
     assert set(reasons(res, [s for s in res.names if s.startswith("bad")])) == {"no_vector"}
     mostly(res, base[:40], "A")  # the bad rows did not disturb anyone
     mostly(res, base[40:], "B")
+
+
+def test_faces_that_nobody_named_give_no_groups_and_do_not_raise():
+    """A site where nobody has checked a usable face yet, and no weak names are passed."""
+    m = Maker(12)
+    sids = m.add("u", "A", 12) + m.add("ub", "B", 12, body="B")  # half of them have a body too
+    res = m.run()
+    assert named(res, sids) == [None] * 24 and reasons(res, sids) == ["no_groups"] * 24
+    assert res.face_groups == {} and res.body_groups == {}
+
+
+def test_bodies_that_nobody_named_give_no_groups_and_do_not_raise():
+    m = Maker(13)
+    sids = m.add("u", None, 8, body="A")
+    res = m.run()
+    assert named(res, sids) == [None] * 8 and reasons(res, sids) == ["no_groups"] * 8
+    assert res.face_groups == {} and res.body_groups == {}
 
 
 def test_a_bad_face_row_does_not_hide_a_good_body():
@@ -717,7 +736,7 @@ def test_only_probes_get_an_answer_but_other_pictures_still_shape_the_groups():
     only = m.add("p", "A", 3, weak="A")  # 3 probes alone are below min_core
     m.add("other", "A", 57, weak="A", probe=False)
     m.add("b", "B", 60, weak="B", probe=False)
-    res = m.run()
+    res = m.run(OLD)
     assert set(res.names) == set(only)
     assert named(res, only) == ["A"] * 3
     assert res.face_groups["A"].n_members == 60
@@ -748,7 +767,7 @@ def test_group_reports_on_a_small_case_counted_by_hand():
 def test_a_group_below_min_core_is_inactive_and_its_pictures_stay_unnamed():
     m = three_people(17)
     d = m.add("d", "D", 2, weak="D", weights=dict(a_c=0.1, a_i=0.9, a_n=0.4))  # two pictures: below min_core = 5
-    res = m.run()
+    res = m.run(OLD)
     assert "D" not in res.face_groups  # not a group, so nothing to report
     assert [res.face_groups[p].n_members for p in "ABC"] == [60, 60, 60]  # and its pictures sit in no group
     assert named(res, d) == [None, None] and reasons(res, d) == ["below_floor"] * 2
@@ -768,7 +787,7 @@ def test_a_handful_under_another_persons_name_is_no_group_and_no_dispute():
 def test_a_few_pictures_under_a_tiny_name_stay_in_the_pool_yet_get_named():
     m = three_people(23)
     tiny = m.add("t", "B", 3, weak="T")  # 3 < min_core: "T" is not a group
-    res = m.run()
+    res = m.run(OLD)
     assert [res.face_groups[p].n_members for p in "ABC"] == [60, 60, 60]  # the pool shapes no group
     assert "T" not in res.face_groups
     assert named(res, tiny) == ["B"] * 3  # judged in F5 like any picture: they clear exactly B's floor
@@ -780,7 +799,7 @@ def test_a_dropped_group_stays_dropped_and_its_pictures_are_pool():
     x = m.add("x", "D", 3, weak="X", weights=dd)
     m.add("xc", "C", 2, weak="X")  # X starts with 5 = min_core, but the two C pictures are removed in round 1
     wa = m.add("wa", "D", 1, weak="A", weights=dd)  # a stranger under A's name is removed from A as well
-    res = m.run()
+    res = m.run(OLD)
     g = res.face_groups["X"]
     assert (g.n_weak, g.n_members, g.active) == (5, 0, False)  # a group that fell below min_core never comes back
     assert [res.face_groups[p].n_members for p in "ABC"] == [60, 60, 60]  # nothing moved: the pool is no group
@@ -857,9 +876,9 @@ def test_a_picture_is_never_named_by_a_group_because_of_itself():
 
 
 def test_cleaning_stops_and_reports_how_many_rounds_it_took():
-    res = three_people(20).run()
+    res = three_people(20).run(OLD)
     assert 2 <= res.rounds <= 4  # round 1 has no floors; it stops on a later round that changes nothing
-    assert three_people(20).run(Params(rounds=1)).rounds == 1
+    assert three_people(20).run(replace(OLD, rounds=1)).rounds == 1
 
 
 
@@ -898,7 +917,7 @@ def test_a_hard_impostor_that_clears_the_single_class_floor_does_not_clear_its_o
 
 
 def test_a_class_with_too_few_impostors_falls_back_to_both_classes():
-    res = regroup(_hard_items(), Params(min_impostors=7))  # A has 6 hard impostors, 12 easy ones
+    res = regroup(_hard_items(), replace(OLD, min_impostors=7))  # A has 6 hard impostors, 12 easy ones
     a = res.face_groups["A"]
     both = 0.4 + 2.5758293035489004 * np.sqrt(0.02)  # mean + z * std of all 18 scores (12 at 0.3, 6 at 0.6)
     assert (a.floor, a.floor_hard) == (pytest.approx(0.3), pytest.approx(both))  # the hard bar from all of them
@@ -1376,7 +1395,7 @@ def test_cleaning_is_not_judged_by_the_own_bar_only_the_final_names_are():
     for p in "ABC":
         m.add(p, p, 40, weak=p, weights=loose)
     m.add("x", "D", 10, weak="A", weights=STRANGER)  # strangers under A's name: cleaning takes them out
-    res = m.run()
+    res = m.run(OLD)
     # pinned from the run before the own bar existed: the members of each group after cleaning, and the rounds
     assert [res.face_groups[p].n_members for p in "ABC"] == [40, 40, 40]
     assert res.rounds == 4

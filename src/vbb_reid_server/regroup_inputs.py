@@ -1,8 +1,9 @@
 """Earlier nights for the nightly regroup (docs/DESIGN_nightly_regroup.md, "Earlier nights (item 122)", E1-E7).
 
 A quiet night leaves some people with too few pictures for a bar. This reads the face names the nightly job gave on
-the nights before and offers them, as weak pictures, to the people who are thin tonight. It reads files only: run
-records, label files and the face cache through a ``face_table`` function the caller passes. No network.
+the nights before and offers them, as weak pictures, to the people who are thin tonight. Off by default since plan
+decision 49 (``EarlierPolicy.nights`` 0): nobody checked those names. It reads files only: run records, label files and
+the face cache through a ``face_table`` function the caller passes. No network.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ from .vetting import VetPolicy, clear_crop
 
 @dataclass(frozen=True)
 class EarlierPolicy:
-    nights: int = 7  # look back this many nights before the probe night; 0 = off
+    # nights to look back before the probe night; 0 = off, the default: only human-checked pictures are examples
+    nights: int = 0
     top_up: int = 30  # a person with fewer pictures than this tonight is topped up to it
     namers: tuple[str, ...] = ("decide", "regroup")  # whose label files may be read (E6)
     test_runs: bool = False  # E1: also read dry runs (DHW's test line)
