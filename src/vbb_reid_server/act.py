@@ -5,6 +5,10 @@ Each morning one reviewer watches the footage of a random sample of those stretc
 person, and says what the boxed person is doing. The page never shows what the system said (kind, person, actions): the
 per-kind tally of agreements is the first measured accuracy of the activity layer.
 
+One activity is one known person's unbroken stay with a baby; its name is one field of it, and counts only as far as the
+activity's readings back it (owner 2026-12-23). So the results lead with the scored clips in three groups (``name_support``):
+the name is backed by its readings, the name is unsure, or there is no hands-on name (nearby).
+
 The review unit is one board's day, ``<facility>_<day>_<did>``:
 
 - ``build`` (``act-build``): pulls the day's activities and the footage and track-box files' links from the backend once,
@@ -98,6 +102,11 @@ NO_NAME = [k for k in OPTION_KEYS
 # reviewer's habits still hold; the answers added that day take Q, W, E and R.
 KEYS = {"holding": "1", "changing": "2", "feeding": "3", "burping": "r", "bath": "4", "dressing_drying": "5", "soothing": "6",
         "massage": "q", "play": "w", "cleaning": "e", "nearby": "7", "not_with_baby": "8", "wrong_person": "9", "cant_tell": "0"}
+# The answers that say the person was doing something with the baby: every activity answer but "only near" and "not with
+# the baby". On a clip whose name is unsure (``name_support``), one of these ticked means the stay itself was real care.
+CARE_ANSWERS = [k for k in OPTION_KEYS if k not in NOT_SCORED and k not in ("nearby", "not_with_baby")]
+# The readings' words that carry a name, where they are not the words of the name's own group: the old joined name.
+_NAME_WORDS = {"mealtime": ("feeding", "burping")}
 
 MARGIN_S = 5            # footage kept before an activity's start and after its last second
 MIN_PER_KIND = 3        # per board, up to this many of each answer group are drawn (while there is room) before the rest is filled
@@ -164,6 +173,46 @@ def answer_group(kind) -> str:
     does not score. Names of one group (bathing and supporting_in_water) are drawn together, so within one board and one group
     the draw is uniform; feeding and burping are two groups."""
     return scored_group(kind) or "unscored"
+
+
+def name_support(it: dict, fz: dict | None = None) -> str:
+    """How far a drawn clip's readings back the system's name for it (owner 2026-12-23: the name is one field of an
+    activity, shown only when its readings support it). The camera reads the scene about every 20 seconds and gives one
+    word each time; the activity is named by the hands-on word most readings gave, even when that is one reading of several.
+
+    - ``nearby``: the activity has no hands-on name, so there is nothing to back.
+    - ``unsure``: exactly one reading carries the name and the activity has other readings, which say something else.
+    - ``holds``: two or more readings carry the name, or the activity has a single reading.
+    - ``unknown``: the clip was frozen without usable word counts (``activity.actions``), or with none for its name.
+
+    A reading carries the name when its word is scored under the same answer as the name (dressing and drying, bathing and
+    supporting in the water), since the reviewer could not tell them apart either. Groups are read as the clip's unit ``fz``
+    means them (``unit_group``; today's when no unit is given): in a unit drawn while feeding and burping were one activity,
+    a burping reading carries the name feeding. This is the only copy of the rule today:
+    when a backend reader first shows an activity's name, the rule moves into the nursery library and the backend sends the
+    verdict with each activity."""
+    kind = it.get("kind")
+    if kind == "nearby":
+        return "nearby"
+    activity = it.get("activity")
+    counts = activity.get("actions") if isinstance(activity, dict) else None
+    if not isinstance(counts, dict) or not all(isinstance(w, str) and type(n) is int and n >= 0 for w, n in counts.items()):
+        return "unknown"
+    unit = fz if fz is not None else {"groups": GROUPS}
+    group = unit_group(unit, scored_group(kind))
+    words = _NAME_WORDS.get(kind) or [w for w in counts
+                                      if w == kind or (group is not None and unit_group(unit, scored_group(w)) == group)]
+    carried, readings = sum(counts.get(w, 0) for w in words), sum(counts.values())
+    if carried == 0:
+        return "unknown"
+    return "unsure" if carried == 1 and readings > 1 else "holds"
+
+
+def _support() -> dict:
+    """An empty count per ``name_support`` group: ``scored`` clips, of which ``agree`` (the name was ticked); for unsure
+    names also ``care`` (an activity with the baby was ticked: ``CARE_ANSWERS``)."""
+    return {"holds": {"agree": 0, "scored": 0}, "unsure": {"agree": 0, "care": 0, "scored": 0},
+            "nearby": {"agree": 0, "scored": 0}, "unknown": {"agree": 0, "scored": 0}}
 
 
 def video_url_ok(url) -> bool:
@@ -599,7 +648,8 @@ def tally(frozen: dict, marks: dict) -> dict:
     clips answered with what the person did (every answer but ``cant_tell`` and ``wrong_person``, whatever the system's name)
     had each answer of ``NO_NAME`` ticked. ``split``: for a group several answers agree with (mealtime: 喂奶 and 拍嗝), how
     many of its scored clips had each ticked, over the clips answered while they were separate buttons; ``before`` counts the
-    others (an answer saved as 喂奶 / 拍嗝 reads as 喂奶, which would say nothing about burping)."""
+    others (an answer saved as 喂奶 / 拍嗝 reads as 喂奶, which would say nothing about burping). ``support``: the same scored
+    clips by how far the readings back the system's name (``name_support``), as plain counts."""
     answers = marks.get("answers") or {}
     lists = marks.get("lists") or {}
     kinds: dict[str, list[int]] = {}
@@ -607,6 +657,7 @@ def tally(frozen: dict, marks: dict) -> dict:
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
     split = {g: {"of": 0, "counts": {k: 0 for k in a}, "before": 0} for g, a in AGREES.items() if len(a) > 1}
+    sup = _support()
     unscored_kinds: dict[str, int] = defaultdict(int)
     for it in frozen["items"]:
         exp = frozen_group(frozen, it)
@@ -644,6 +695,11 @@ def tally(frozen: dict, marks: dict) -> dict:
         tk["several"] += several
         tk["agree"] += agree
         tk["agree_several"] += agree and several
+        s = sup[name_support(it, frozen)]
+        s["scored"] += 1
+        s["agree"] += agree
+        if "care" in s:
+            s["care"] += any(k in CARE_ANSWERS for k in a)
     vol, total = _volumes(frozen)
     per_kind = {k: _rate(v[0], v[1], vol.get(k, 0)) for k, v in sorted(kinds.items())}
     used = {k: r for k, r in per_kind.items() if r["scored"] and r["volume"]}
@@ -656,7 +712,8 @@ def tally(frozen: dict, marks: dict) -> dict:
     else:
         rate, text = None, f"Overall agreement: nothing scored yet ({total} activities pulled)"
     return {"did": frozen.get("did"), "per_kind": per_kind, **out, "unscored_kinds": dict(sorted(unscored_kinds.items())),
-            "ticks": tk, "no_name": nn, "split": split, "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
+            "ticks": tk, "no_name": nn, "split": split, "support": sup,
+            "overall": {"rate": rate, "covered": covered, "total": total, "text": text}}
 
 
 def ticks_text(tk: dict) -> str:
@@ -692,6 +749,30 @@ def no_name_text(nn: dict) -> str:
             f"out). A clip ticked only with these counts against the system's name.")
 
 
+def support_lines(sup: dict) -> list[str]:
+    """The three lines the results lead with: the scored clips by how far the readings back the system's name."""
+    def of(c):
+        return f"{c['agree']} of {c['scored']} clips agree." if c["scored"] else "no scored clip."
+
+    u = sup["unsure"]
+    unsure = (f"{u['scored']} clips; in {u['care']} the reviewer ticked an activity with the baby, in {u['agree']} the name "
+              f"itself.") if u["scored"] else "no scored clip."
+    return [f"Name backed by its readings: {of(sup['holds'])}",
+            f"Name unsure (one reading carries it, the activity's other readings say something else): {unsure}",
+            f"No hands-on name (nearby): {of(sup['nearby'])}"]
+
+
+def support_note(sup: dict) -> str:
+    """What the three lines count, and which scored clips they leave out."""
+    n = sup["unknown"]["scored"]
+    out = ("" if not n else f" {n} scored clip carries no word counts for its name and is left out." if n == 1
+           else f" {n} scored clips carry no word counts for their name and are left out.")
+    return ("Plain counts of scored clips, not weighted by volume, with no bound. The camera reads the scene about every 20 "
+            "seconds and gives one word each time. A name is backed when two or more of the activity's readings carry it "
+            "(readings under one answer count together) or when the activity has a single reading; it is unsure when one "
+            "reading carries it and the activity's other readings say something else." + out)
+
+
 def pooled(units: list[tuple[dict, dict]]) -> dict:
     """Finished units (``(frozen, marks)``) pooled over days. NO number here has a bound: days differ in volume and in how many
     were drawn, so a pool of them is not one random subset. Per board and group: the days' rates (agree / scored) weighted by
@@ -704,9 +785,13 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
     tk = {"scored": 0, "several": 0, "agree": 0, "agree_several": 0}
     nn = {"counts": {k: 0 for k in NO_NAME}, "of": 0}
     split = {g: {"of": 0, "counts": {k: 0 for k in a}, "before": 0} for g, a in AGREES.items() if len(a) > 1}
+    sup = _support()
     for fz, mk in units:
         t = tally(fz, mk)
         grand += t["overall"]["total"]
+        for g, c in t["support"].items():
+            for k, n in c.items():
+                sup[g][k] += n
         for k in tk:
             tk[k] += t["ticks"][k]
         nn["of"] += t["no_name"]["of"]
@@ -748,7 +833,7 @@ def pooled(units: list[tuple[dict, dict]]) -> dict:
     else:
         rate, text = None, "Overall agreement: nothing scored yet"
     return {"cells": rows, "per_kind": per_kind, "excluded": excluded, "ticks": tk, "no_name": nn, "split": split,
-            "overall": {"rate": rate, "text": text}}
+            "support": sup, "overall": {"rate": rate, "text": text}}
 
 
 # ------------------------------------------------------------------------------------- the store --
@@ -1008,7 +1093,9 @@ unit takes no more answers.</p>
 <table><tr><th>board</th><th>group</th><th>agree</th><th>scored</th><th>agreeing (weighted by volume, no bound)</th><th>pulled (all days)</th><th>pulled on days with a scored answer (the weight)</th></tr>{cell_rows}</table>
 <h3>By group, across boards</h3>
 <table><tr><th>group</th><th>agreeing (weighted by volume, no bound)</th><th>boards</th><th>pulled</th></tr>{kind_rows}</table>
-<p><b>{e(p['overall']['text'])}</b></p>
+<p><b>{'<br>'.join(e(x) for x in support_lines(p['support']))}</b></p>
+<p class=muted>{e(support_note(p['support']))}</p>
+<p>{e(p['overall']['text'])}</p>
 <p>{e(ticks_text(p['ticks']))}</p>
 <p>{e(no_name_text(p['no_name']))}</p>
 <p>{e(split_text(p['split']))}</p>
@@ -1033,7 +1120,9 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False) -> st
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
 <body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
-<p><b>{e(t['overall']['text'])}</b></p>
+<p><b>{'<br>'.join(e(x) for x in support_lines(t['support']))}</b></p>
+<p class=muted>{e(support_note(t['support']))}</p>
+<p>{e(t['overall']['text'])}</p>
 <p>{e(ticks_text(t['ticks']))}</p>
 <p>{e(no_name_text(t['no_name']))}</p>
 <p>{e(split_text(t['split']))}</p>

@@ -844,6 +844,129 @@ def test_pooled_cells_add_up_over_days():
     assert (cell["agree"], cell["scored"], cell["volume"]) == (10, 20, 400) and cell["rate"] == pytest.approx(0.75)
 
 
+# ------------------------------------------------------------- the name and its readings (#103) --
+def _ita(i, did, kind, actions):
+    """A drawn clip with the word counts of its activity's readings, as frozen with it."""
+    return _it(i, did, kind) | {"activity": {"kind": kind, "actions": actions}}
+
+
+def test_a_name_holds_when_its_readings_back_it_and_is_unsure_when_one_reading_stands_against_the_rest():
+    # owner 2026-12-23: one activity is one known person's unbroken stay with a baby; its name is one field of it, shown
+    # only when its readings support it
+    s = lambda kind, actions: act.name_support(_ita(0, "73", kind, actions))  # noqa: E731
+    assert s("soothing", {"other": 3, "soothing": 1}) == "unsure"   # one reading names two minutes of something else
+    assert s("changing", {"idle": 1, "chores": 2, "changing": 1}) == "unsure"
+    assert s("bathing", {"bathing": 1, "supervising": 1}) == "unsure"
+    assert s("holding", {"holding": 1}) == "holds"                  # the activity's only reading
+    assert s("holding", {"holding": 1, "chores": 0}) == "holds"
+    assert s("holding", {"holding": 2}) == "holds"
+    assert s("holding", {"holding": 2, "changing": 1}) == "holds"
+    assert s("dressing", {"holding": 2, "dressing": 2}) == "holds"  # a tie: two readings still carry it
+    assert s("soothing", {"other": 3, "soothing": 2}) == "holds"
+    # two readings under one answer of the page back each other
+    assert s("dressing", {"dressing": 1, "drying": 1}) == "holds"
+    assert s("bathing", {"bathing": 1, "supporting_in_water": 1}) == "holds"
+    assert s("feeding", {"feeding": 1}) == "holds" and s("burping", {"burping": 3}) == "holds"
+    assert s("mealtime", {"feeding": 1, "burping": 1}) == "holds"   # the old joined name: both words carry it
+    assert s("mealtime", {"feeding": 1, "chores": 1}) == "unsure"
+    # no hands-on name: nothing to back
+    assert s("nearby", {"chores": 1}) == "nearby" and s("nearby", {"other": 1, "walking": 1}) == "nearby"
+    assert act.name_support(_it(0, "73", "nearby")) == "nearby"
+    # no usable word counts, or none for the name: nothing can be said, so the clip is in none of the three groups
+    for it in (_it(0, "73", "holding"), _ita(0, "73", "holding", None), _ita(0, "73", "holding", []),
+               _ita(0, "73", "holding", {}), _ita(0, "73", "holding", {"chores": 2}),
+               _ita(0, "73", "holding", {"holding": True, "chores": 1}), _ita(0, "73", "holding", {"holding": 1, "chores": -1}),
+               _ita(0, "73", "holding", {"holding": 1, "chores": "2"}), _ita(0, "73", "holding", {"holding": 1.0, "chores": 1}),
+               _it(0, "73", "holding") | {"activity": "x"}):
+        assert act.name_support(it) == "unknown", it
+
+
+def test_in_a_unit_drawn_while_feeding_and_burping_were_one_activity_a_burp_backs_the_name_feeding():
+    it = _ita(0, "73", "feeding", {"feeding": 1, "burping": 1})
+    old, new = _unit("73", [it], {"feeding": 1}, old=True), _unit("73", [it], {"feeding": 1})
+    assert act.name_support(it, old) == "holds"       # the joined activity: two readings carry it
+    assert act.name_support(it, new) == "unsure" and act.name_support(it) == "unsure"  # two activities: one reading against one
+    assert act.tally(old, {"answers": {"0": ["burping"]}})["support"]["holds"] == {"agree": 1, "scored": 1}
+    assert act.tally(new, {"answers": {"0": ["burping"]}})["support"]["unsure"] == {"agree": 0, "care": 1, "scored": 1}
+
+
+def _support_unit(did="73"):
+    """One unit with clips of every kind of support, and its answers."""
+    items = [_ita(0, did, "holding", {"holding": 3}), _ita(1, did, "holding", {"holding": 2, "chores": 1}),
+             _ita(2, did, "changing", {"changing": 1}),                                     # the name holds: 3 clips
+             _ita(3, did, "soothing", {"other": 3, "soothing": 1}), _ita(4, did, "changing", {"chores": 2, "changing": 1}),
+             _ita(5, did, "soothing", {"idle": 2, "soothing": 1}), _ita(6, did, "dressing", {"other": 1, "dressing": 1}),
+             _ita(7, did, "nearby", {"chores": 1}), _ita(8, did, "nearby", {"other": 2}),    # no hands-on name: 2 clips
+             _it(9, did, "holding"),                                                         # no word counts
+             _ita(10, did, "soothing", {"other": 1, "soothing": 1}),                         # unsure, 看不清: not scored
+             _ita(11, did, "soothing", {"other": 1, "soothing": 1}),                         # unsure, unanswered
+             _ita(12, did, "chores", {"chores": 1, "holding": 1})]                           # a name the check does not score
+    answers = {"0": ["holding"], "1": ["feeding"], "2": ["changing", "cleaning"],
+               "3": ["cleaning"],           # unsure: an activity with the baby, not the name
+               "4": ["changing"],           # unsure: the name itself
+               "5": ["not_with_baby"],      # unsure: no activity with the baby
+               "6": ["nearby"],             # unsure: only near
+               "7": ["nearby"], "8": ["holding"], "9": ["holding"], "10": ["cant_tell"], "12": ["holding"]}
+    return _unit(did, items, {"holding": 10, "changing": 4, "soothing": 4, "dressing": 2, "nearby": 5, "chores": 9}), answers
+
+
+SUPPORT = {"holds": {"agree": 2, "scored": 3}, "unsure": {"agree": 1, "care": 2, "scored": 4},
+           "nearby": {"agree": 1, "scored": 2}, "unknown": {"agree": 1, "scored": 1}}
+SUPPORT_LINES = ["Name backed by its readings: 2 of 3 clips agree.",
+                 "Name unsure (one reading carries it, the activity's other readings say something else): 4 clips; in 2 the "
+                 "reviewer ticked an activity with the baby, in 1 the name itself.",
+                 "No hands-on name (nearby): 1 of 2 clips agree."]
+
+
+def test_the_tally_splits_the_scored_clips_by_how_far_the_readings_back_the_name():
+    fz, answers = _support_unit()
+    t = act.tally(fz, {"answers": answers})
+    assert t["support"] == SUPPORT
+    # the same clips as the plain count: nothing scored is lost or counted twice
+    assert sum(g["scored"] for g in t["support"].values()) == t["ticks"]["scored"] == 10
+    assert sum(g["agree"] for g in t["support"].values()) == t["ticks"]["agree"] == 5
+    assert act.support_lines(t["support"]) == SUPPORT_LINES
+    note = act.support_note(t["support"])
+    assert "1 scored clip carries no word counts for its name and is left out" in note
+    assert "not weighted by volume" in note and "no bound" in note
+
+
+def test_the_three_lines_say_so_when_nothing_is_scored_and_the_note_is_silent_when_every_clip_has_counts():
+    t = act.tally(_unit("73", [_ita(0, "73", "holding", {"holding": 2})], {"holding": 1}), {"answers": {}})
+    assert act.support_lines(t["support"]) == ["Name backed by its readings: no scored clip.",
+                                               "Name unsure (one reading carries it, the activity's other readings say "
+                                               "something else): no scored clip.",
+                                               "No hands-on name (nearby): no scored clip."]
+    assert "left out" not in act.support_note(t["support"])
+
+
+def test_pooled_units_add_up_the_split_by_support():
+    a, b = _support_unit("73"), _support_unit("74")
+    assert _pool(a, b)["support"] == {g: {k: 2 * n for k, n in c.items()} for g, c in SUPPORT.items()}
+    assert _pool(a)["support"] == SUPPORT
+
+
+def test_the_three_lines_head_a_units_results_and_the_list_and_count_finished_units_only(tmp_path):
+    root = tmp_path / "verify"
+    fz, answers = _support_unit()
+    d = root / "act" / UNIT
+    d.mkdir(parents=True)
+    (d / "frozen.json").write_text(json.dumps(fz))
+    (d / "act_marks.json").write_text(json.dumps({"answers": answers, "done": False, "reviewer": ""}))
+    A = act.ActStore(root)
+    page = html.unescape(act.index_html(A))  # the unit is still open: its answers are in no figure of the list
+    assert "Name backed by its readings: no scored clip." in page and "2 of 3 clips agree" not in page
+    (d / "act_marks.json").write_text(json.dumps({"answers": answers, "done": True, "reviewer": ""}))
+    for text in (html.unescape(act.index_html(A)), html.unescape(act.results_html(UNIT, A.frozen(UNIT), A.marks(UNIT)))):
+        for line in SUPPORT_LINES:
+            assert line in text
+        assert "1 scored clip carries no word counts for its name and is left out" in text
+        assert text.index(SUPPORT_LINES[0]) < text.index(SUPPORT_LINES[1]) < text.index(SUPPORT_LINES[2]) \
+            < text.index("Overall agreement")  # the three lines come first; the volume-weighted figure stays below them
+        assert "<b>Overall agreement" not in text
+    assert "at least" not in html.unescape(act.index_html(A))  # still no bound on a pooled number
+
+
 # ------------------------------------------------------------------------------------ server --
 class Resp:
     def __init__(self, status, headers, data):
