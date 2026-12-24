@@ -9,7 +9,7 @@ const scenario = process.argv[3];
 
 function make() {
   const els = {}, listeners = {}, raf = [], fetched = [], drawn = [], docListeners = {}, held = [], hold = { on: false },
-    saved = { answers: {} }, fail = { next: 0 };
+    saved = { answers: {}, texts: {} }, fail = { next: 0 }, confirms = [];
   const mk = id => els[id] || (els[id] = { id, textContent: "", className: "", hidden: false, value: "", tagName: "DIV", dataset: {},
     children: [], classList: { toggle() {} }, appendChild(c) { this.children.push(c); }, onclick: null, onchange: null,
     blur() {}, disabled: false });
@@ -26,30 +26,33 @@ function make() {
   const ctx = { strokeStyle: "", lineWidth: 0, clearRect() { drawn.length = 0; }, strokeRect(x) { drawn.push([this.strokeStyle, Math.round(x)]); } };
   c.getContext = () => ctx;
   const g = {
-    document: { getElementById: mk, createElement: () => mk("_" + Math.random()), querySelectorAll: () => [],
+    document: { getElementById: mk, createElement: () => mk("_" + Math.random()), querySelectorAll: () => [], activeElement: null,
       addEventListener(n, f) { docListeners[n] = f; } },
-    requestAnimationFrame: f => raf.push(f), localStorage: { getItem: () => "", setItem() {} }, confirm: () => true,
+    requestAnimationFrame: f => raf.push(f), localStorage: { getItem: () => "", setItem() {} },
+    confirm: m => { confirms.push(m); return true; },
     fetch: (url, opts) => { const method = (opts && opts.method) || "GET", body = opts && opts.body ? JSON.parse(opts.body) : null;
       fetched.push({ url, method, body });
       const failing = method === "POST" && fail.next > 0 && fail.next-- > 0;   // this save fails, and changes nothing
       const reply = () => { if (failing) return { ok: false, json: () => Promise.reject(new Error("no json")),
                                                   text: () => Promise.resolve("boom") };
         if (body && "i" in body && Array.isArray(body.answer)) {
-          if (body.answer.length) saved.answers[String(body.i)] = body.answer; else delete saved.answers[String(body.i)]; }
-        return { ok: true, json: () => Promise.resolve({ answers: JSON.parse(JSON.stringify(saved.answers)), reviewer: "" }),
+          if (body.answer.length) saved.answers[String(body.i)] = body.answer; else delete saved.answers[String(body.i)];
+          if ("text" in body) { if (body.text) saved.texts[String(body.i)] = body.text; else delete saved.texts[String(body.i)]; } }
+        return { ok: true, json: () => Promise.resolve({ answers: JSON.parse(JSON.stringify(saved.answers)),
+                                                         texts: Object.assign({}, saved.texts), reviewer: "" }),
                  text: () => Promise.resolve("") }; };
       if (hold.on) return new Promise(r => held.push(() => r(reply())));
       return Promise.resolve(reply()); },
     location: {}, console, __raf: raf,
   };
   const fn = new Function(...Object.keys(g), src + "\n;return {tick: () => { const q = __raf.splice(0); q.forEach(f => f()); }};");
-  return { v, els, fetched, drawn, docListeners, held, hold, fail, api: fn(...Object.values(g)) };
+  return { v, els, fetched, drawn, docListeners, held, hold, fail, confirms, saved, doc: g.document, api: fn(...Object.values(g)) };
 }
 const settle = () => new Promise(r => setTimeout(r, 0));
 const text = el => (el && el.textContent) || "";
 
 (async () => {
-  const { v, els, api, fetched, drawn, docListeners, held, hold, fail } = make();
+  const { v, els, api, fetched, drawn, docListeners, held, hold, fail, confirms, saved, doc } = make();
   const key = k => docListeners.keydown({ key: k, target: { tagName: "BODY" }, preventDefault() {} });
   const posts = () => fetched.filter(f => f.method === "POST");
   await settle();                                   // the saved-answers fetch has answered: the first clip is loaded
@@ -133,6 +136,66 @@ const text = el => (el && el.textContent) || "";
     while (held.length) { held.shift()(); await settle(); await settle(); }
     out.bodies = posts().filter(f => f.body && "answer" in f.body).map(f => [f.body.i, f.body.answer]);
     out.end = text(els.status);
+  } else if (scenario === "other_text") {           // 其它 and its words: the box shows with the tick; words save on their own
+    const answered = () => posts().filter(f => f.body && "answer" in f.body);
+    out.hidden_at_start = els.text.hidden; out.hint = els.text.placeholder;
+    key("y"); await settle();
+    out.hidden_after_other = els.text.hidden;
+    els.text.value = " 剪头发 "; els.text.onchange(); await settle();
+    key("1"); await settle();                       // another tick: no words travel with it
+    key("ArrowRight");
+    out.hidden_on_next = els.text.hidden; out.value_on_next = els.text.value;
+    const before = answered().length;
+    els.text.value = "x"; els.text.onchange(); await settle();   // words typed on a clip that has no 其它
+    out.typed_while_other_is_not_ticked = answered().length - before;
+    key("ArrowLeft"); out.value_back = els.text.value; key("ArrowRight");
+    key("y"); await settle();                       // clip 2: 其它 with no words
+    els.done.onclick(); await settle(); await settle();
+    out.confirms = confirms;
+    out.posts = answered().map(f => [f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+  } else if (scenario === "text_fail") {            // words whose save failed: kept, in sight, and sent with the next save
+    const answered = () => posts().filter(f => f.body && "answer" in f.body);
+    key("y"); await settle();
+    fail.next = 1;
+    els.text.value = "剪头发"; els.text.onchange(); await settle(); await settle();   // this save fails; the page re-reads
+    out.after_fail = text(els.status); out.box_after_fail = els.text.value;
+    els.done.onclick(); await settle(); await settle();
+    out.done_refused = !posts().some(f => f.body && f.body.done);
+    key("1"); await settle(); await settle();       // a tick on the same clip: the owed words go with it
+    out.after_tick = text(els.status); out.box_after_tick = els.text.value; out.saved_texts = Object.assign({}, saved.texts);
+    key("7"); await settle();
+    out.posts = answered().map(f => [f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+  } else if (scenario === "typing") {               // a save's reply arrives while the reviewer is typing in the box
+    const answered = () => posts().filter(f => f.body && "answer" in f.body);
+    hold.on = true; key("y"); await settle();       // 其它: its save has not answered yet
+    doc.activeElement = els.text; els.text.value = "正在打字";
+    hold.on = false; held.shift()(); await settle(); await settle();
+    out.value_while_typing = els.text.value;
+    let blurred = 0; els.text.blur = () => { blurred++; };
+    els.text.onkeydown({ key: "Enter", isComposing: true });   // Enter that confirms a word in an input method
+    out.enter_in_an_input_method_does_not = blurred === 0;
+    els.text.onkeydown({ key: "Enter", isComposing: false });
+    out.enter_blurs = blurred === 1;
+    doc.activeElement = null; els.text.onchange(); await settle();
+    out.value_after_leaving = els.text.value;
+    out.posts = answered().map(f => [f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+  } else if (scenario === "closing") {              // words typed while "Mark done" waits for a save
+    key("y"); await settle();
+    hold.on = true; key("1"); await settle();       // a tick whose save has not answered
+    els.done.onclick(); await settle();             // "Mark done" waits for it
+    els.text.value = "太晚了"; els.text.onchange(); await settle();
+    out.status = text(els.status); out.box = els.text.value;
+    hold.on = false;
+    while (held.length) { held.shift()(); await settle(); await settle(); }
+    out.texts_sent = posts().filter(f => f.body && "text" in f.body).length;
+  } else if (scenario === "second") {               // the second look: three marks, its own address, no "Mark done"
+    out.labels = els.choices.children.map(b => b.textContent);
+    out.done_hidden = els.done.hidden; out.howto = text(els.howto); out.q = text(els.secondq); out.title = text(els.title);
+    out.text_hidden = els.text.hidden; out.hint = els.text.placeholder;
+    key("1"); await settle(); key("2"); await settle(); key("2"); await settle();   // right, wrong, then unmarked
+    els.text.value = "备注"; els.text.onchange(); await settle();
+    out.posts = posts().map(f => [f.url, f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+    out.gets = fetched.filter(f => f.method === "GET").map(f => f.url);
   } else if (scenario === "switch") {               // control: a normal two-part clip
     v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
     out.start = v._t;
