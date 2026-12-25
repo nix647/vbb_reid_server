@@ -7,7 +7,7 @@
   adjudicate-sample  draw the stratified adjudication sample
   adjudicate-page    build the HTML page for a sample
   adjudicate-score   score a shadow run against exported answers
-  prune              delete cached crops / embeddings older than N days
+  prune              delete cached crops / body embeddings older than N days
   quality-report     which face-quality measures predict a reliable match (on human labels)
   inspect            every measure, reference status and face score of given sightings
   doctor             check GPU, ONNX Runtime providers, torch, and (optionally) load a model set
@@ -387,7 +387,7 @@ def cmd_prune(args) -> None:
     from .embed import prune
     n_c = CropStore(None, args.cdn_cache, fetch=False).prune_cdn(args.days) if args.cdn_cache else 0
     n_e = prune(args.emb, args.days) if args.emb else 0
-    print(f"[prune] removed {n_c} cached crops, {n_e} embedding files older than {args.days} days")
+    print(f"[prune] removed {n_c} cached crops, {n_e} body embedding files older than {args.days} days")
 
 
 def _refs_export(args):  # -> (export, answers given directly, backend context or None)
@@ -913,7 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --from-backend: how far back to look (default: the run's reference window, 60)")
     sp.add_argument("--board-days", type=int, default=14,
                     help="with --from-backend: a person with no confirmed picture gets the board's own pictures of "
-                         "them from this many days up to --day (default 14: the face cache's retention)")
+                         "them from this many days up to --day (default 14)")
     sp.add_argument("--exclude", nargs="*", help="sighting ids never to show as a reference")
     sp.add_argument("--per-person", type=int, default=6)
     sp.add_argument("--out", required=True, help="refs.json")

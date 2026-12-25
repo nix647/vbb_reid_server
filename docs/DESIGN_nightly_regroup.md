@@ -42,8 +42,8 @@ site. The nightly run no longer hands in the board's names, staff names without 
 names. Why: a picture the board named wrongly became an example of the wrong person, so the sorter tended to repeat
 the mistake it is there to correct. What follows from it:
 
-- A person's group is their anchors (F3 "Own groups"): with fewer than `min_anchors` checked faces in the reference
-  window they have no group and get no machine name. The "majority vote" for a person without confirmed pictures is
+- A person's group is their anchors (F3 "Own groups"): with fewer than `min_anchors` checked faces they have no group
+  and get no machine name. The "majority vote" for a person without confirmed pictures is
   no longer used by the run.
 - A site gets machine names only when at least two people have such a group and `min_impostors` checked faces of others
   stand against each (F5). A site where nobody has checked anything gets none, and so no stranger labels either (that
@@ -52,6 +52,13 @@ the mistake it is there to correct. What follows from it:
   and it stays on every picture the sorter leaves unnamed.
 - The weak-name rules (F1, F2, the votes of F3, E1-E7) stay in the module. They act only when the caller passes weak
   names, which the run does only with `--earlier-nights N`, N above 0.
+
+**Changed 2026-12-25 (#227, plan decision 50): the answers "not on the list" are examples too, and answers do not
+expire.** Until then the sorter knew listed people only. Someone who is not on the list got the name of the listed
+person they look most like, however many of their pictures people had marked. Now a face name falls when the picture is
+clearly nearer to such marked pictures than that person's own checked pictures are (F7). And checked pictures count
+however old they are ("Kept answers"): once the system runs by itself people answer rarely, and with a memory of 60
+days the machine would forget everybody.
 
 ## Terms
 
@@ -80,6 +87,11 @@ the mistake it is there to correct. What follows from it:
 - **Hard picture**: a face among the least clear share `hard_share` of the night's work set. Every other face is
   an **easy picture**. Faces of unknown quality are easy.
 - **Probe**: a picture of the night being sorted. Only probes get an output row; other items only help.
+- **Unlisted picture**: a picture a human looked at and marked "not on the list". It shapes no group and no bar; only F7
+  uses it.
+- **Lead** of a picture for a person: how much nearer it is to that person's own checked pictures than to the unlisted
+  pictures (the mean of its `unlisted_topk` highest similarities to each, the picture itself left out). Below 0: nearer
+  to people who are not on the list.
 
 ## Module
 
@@ -96,6 +108,7 @@ class Item:
     face: np.ndarray | None   # unit vector of one clear face, else None
     body: np.ndarray | None   # unit vector; the caller passes it for probe-day items only
     face_quality: float | None = None   # the face's quality (see Terms); None = unknown
+    unlisted: bool = False    # a human looked at this very picture: nobody on the list (F7)
 
 @dataclass(frozen=True)
 class Params:
@@ -109,6 +122,9 @@ class Params:
     hard_share: float = 0.25  # share of the least clear faces judged by bars of their own (F5); 0 = one class
     own_share: float = 0.05   # a name also needs a score above this quantile of the group's own members' scores
                               # (F5); inside (0, 0.5), and no value turns it off (owner 2026-12-21)
+    unlisted_share: float = 0.10  # F7: a name falls below this quantile of the leads of the person's own checked
+                              # pictures; inside (0, 0.5), and no value turns it off
+    unlisted_topk: int = 3    # F7: how many nearest pictures of each side are compared
 
 @dataclass(frozen=True)
 class Name:
@@ -121,7 +137,9 @@ class Name:
     reason: str               # see "Reasons"
     others: tuple[str, ...]   # ambiguous: every group whose floor it cleared; disputed: the names in dispute;
                               # not_nearest: the cleared group's names, then the nearest group's; a face that
-                              # cleared no bar (below_floor / no_floor): the nearest group's names
+                              # cleared no bar (below_floor / no_floor): the nearest group's names; not_listed:
+                              # the person whose name was taken back
+    lead: float | None = None # F7: the picture's lead for that person; None = not compared
 
 @dataclass(frozen=True)
 class GroupReport:
@@ -138,6 +156,7 @@ class GroupReport:
     own_bar: float | None = None      # the own bar for easy pictures (faces only; None when the group has fewer than
                                       # 2 members with a score, and then it names nothing; bodies leave it None)
     own_bar_hard: float | None = None # the own bar for hard pictures (faces only)
+    lead_bar: float | None = None     # F7: the lead a face name needs (faces only; None = not compared)
 
 @dataclass(frozen=True)
 class Result:
@@ -150,12 +169,13 @@ class Result:
     dissolved: tuple[tuple[str, tuple[str, ...]], ...]    # (the pile's weak names joined by "|", the people who
                                                           #  claimed it, sorted): see F3
     rounds: int
+    n_unlisted: int = 0                                   # unlisted pictures with a usable face (F7)
 
 def regroup(items: Iterable[Item], params: Params = Params()) -> Result: ...
 ```
 
 `Params.__post_init__` rejects `fmr` outside (0, 1), `dup_share` outside (0, 1], `hard_share` outside [0, 1),
-`own_share` outside (0, 0.5) (NaN included),
+`own_share` and `unlisted_share` outside (0, 0.5) (NaN included),
 `min_core` below 2 (a group of one cannot be scored without itself) and the other counts below 1. A person string
 containing `|` raises `ValueError`: `|` joins the names of a disputed set.
 
@@ -400,10 +420,60 @@ sound on the pictures they judge: faceless pictures of other people cleared a ba
 the nightly job and the board agree, and 1 time in 136 among the answered ones, near the `fmr` of that time, 0.005. At DHW
 every clothes bar is above 1, so clothes name nobody there: staff look alike in clothes.)
 
+## The last check: people who are not on the list (#227)
+
+**F7.** Runs last, after the bodies, on face names only. For each person `g` with a face name tonight:
+
+- own pictures = every item with a usable face and `anchor == g`; unlisted pictures = every item with `unlisted`, a
+  usable face and no anchor (a human's name on the picture wins over the mark).
+- `lead(x)` = (mean of `x`'s `unlisted_topk` highest similarities to `g`'s own pictures) - (the same to the unlisted
+  pictures), `x` itself left out of both.
+- `lead_bar` = the `unlisted_share` quantile of the leads of `g`'s own pictures, but never above 0.
+- A face name with a lead below `lead_bar` falls: no person, `reason="not_listed"`, `others` = that person; score and
+  floor stay. Every other answer stays as it is.
+- Fewer than `unlisted_topk` unlisted pictures, or fewer than two own pictures: no comparison (`lead_bar` None).
+
+Why the bar comes from the person's own pictures: some listed people look like someone who was marked, and a fixed bar
+would take their right names. It also makes wrong marks harmless. A nurse who was marked "not on the list" for weeks
+before being registered has own pictures just as near to those marks, so the bar is low and the names stay.
+
+Why last: a body bar is set by the other people's pictures of the night (B3). Without the refused faces there are fewer
+"others", the body bars drop, and the same strangers get names from the body model instead. Tried first, on 17 nights
+of the care room: body names went from 296 to 2,105, and of those people had judged 26 were right and 67 wrong. So the
+bodies are judged with the face names as they were, and the refused faces drop out afterwards. A refused face is never
+named by its body.
+
+Measured on recorded nights, the installed code -> this code. "Judged" are the pictures people corrected in the app or
+answered on the check page; what they said was hidden from the sorter for the night being sorted.
+
+| Nights | Room | All names (face + body) | Judged: right | wrong: not on the list | wrong: another listed person | wrong: name taken off | Right corrections of the board |
+|---|---|---|---|---|---|---|---|
+| 17 (12-08..12-24) | care (did 73) | 5,615 -> 5,385 | 257 -> 254 | 66 -> 19 | 18 -> 12 | 2 -> 2 | 124 -> 122 |
+| | shower (did 74) | 1,587 -> 1,529 | 67 -> 67 | 22 -> 10 | 4 -> 3 | 3 -> 2 | 25 -> 25 |
+| 28 (11-27..12-24) | care | 9,202 -> 8,805 | 442 -> 435 | 138 -> 80 | 31 -> 17 | 2 -> 2 | 231 -> 227 |
+| | shower | 2,611 -> 2,515 | 110 -> 110 | 64 -> 47 | 7 -> 5 | 6 -> 5 | 51 -> 51 |
+| 27 (from 11-14) | office | 7,006 -> 7,006 | 314 -> 314 | 2 -> 2 | 0 | 0 | 27 -> 27 |
+
+- How many marked faces are needed (15 nights from 12-10, both rooms, wrong names on people not on the list; 73 without
+  the check): 21 with all of them (2,144 to 2,950 a night), 24 to 26 with a quarter, 30 to 32 with a tenth (about 250),
+  48 to 50 with 3% (about 85); 27 with those of the last 7 nights only. Right names stay at 293 to 295 throughout.
+- The 28 nights look weaker for a reason outside the check. Before 12-10, 80 of the 96 wrong face names left are on two
+  people, and those pictures match the same person's checked pictures of later weeks as well as that person's own
+  pictures do (median likeness 0.63 against 0.59, and 0.55 against 0.52; other listed people 0.44 and 0.39). People gave
+  these faces both answers. More marks do not help there: 106 left with the marks known then, 103 with every later mark
+  added.
+- Among the corrections, the pictures where the board had named one listed person as another: 112 -> 110 right in the
+  care room and 24 -> 24 in the shower room (17 nights).
+- A new person known by few pictures (each of the six listed people in turn cut to their first 5 / 10 / 20 checked
+  faces, 17 nights): right names 105 -> 104, 157 -> 152, 187 -> 184; that person's name on people not on the list
+  70 -> 67, 78 -> 63, 94 -> 60. The check does not hurt a newcomer, but protects them less.
+- 5 to 10% of the checked pictures marked "not on the list" by mistake: 248 to 262 right, 30 to 34 wrong in the care
+  room, against 254 and 33 without mistakes.
+
 ## Reasons
 
-`anchor`, `named`, `disputed`, `ambiguous`, `not_nearest`, `below_floor`, `no_floor`, `no_groups`, `no_vector` (a
-probe with neither a usable face nor a usable body).
+`anchor`, `named`, `disputed`, `ambiguous`, `not_nearest`, `below_floor`, `no_floor`, `no_groups`, `not_listed` (F7),
+`no_vector` (a probe with neither a usable face nor a usable body).
 
 ## Input rules
 
@@ -419,7 +489,7 @@ probe with neither a usable face nor a usable body).
 ## Earlier nights (item 122)
 
 **Off by default since 2026-12-23** (`EarlierPolicy.nights` 0, plan decision 49): these are names no human checked. The
-quiet-night problem below is met by the confirmed pictures of the whole reference window, which are in the work set every
+quiet-night problem below is met by all the confirmed pictures, which are in the work set every
 night. The option stays for experiments; it has not been measured together with the rule above.
 
 **Why.** A quiet night leaves the sorter silent. A bar needs at least `min_impostors` pictures of *other* people,
@@ -495,7 +565,7 @@ def earlier_items(*, facility, day, runs_dir, face_table, key, roster, tonight, 
   without a real run, without its labels file, or whose face table is empty or cannot be read (missing, unreadable,
   or stored in an older cache format: `embed.StaleCache`) contributes nothing; its `NightReport.status` says why.
   A night in `skip_days` (the caller could not pull its current overlays) is not read at all: `"no_overlays"`.
-  Keep `nights` well inside the face cache's retention (14 days, decision 14).
+  (`prune` no longer deletes face tables, plan decision 50.)
 - E2. **Face names only**: rows with `state == "known"`, `via == "face"` and a person id. A clothes name is
   same-day evidence and says nothing about the face.
 - E3. **Weak, never final**: the person is `key(person_id)` (tonight's merge chain), kept only when it is in
@@ -559,11 +629,16 @@ activated, as now.
     correction-list answer (`trusted`, saved before the cutoff per `Trusted.info`) naming a person on the roster;
     otherwise a staff `known` label with the reviewed mark, `corrected_ts` before the cutoff, person on the roster.
     An answer of "not on the list" gives no anchor, and that picture gets no machine row.
+  - **Unlisted picture** (F7): the last check-page answer is "not on the list", or, without one, the app's own mark by
+    someone who looked at the picture (`human_state` `stranger` with the reviewed mark). Not: a reference picture a
+    reviewer removed from a person (it may show someone else on the list), and not an answer naming a person who is off
+    the roster (it may be a second registration of a listed person).
   - **Weak name**: none, for every probe and every earlier confirmed picture (plan decision 49). A staff `known` label
     without the reviewed mark and the board's `known` name are not examples.
-  - **Earlier confirmed pictures**: sightings of the facility before `day`, within `ref_policy.window_days`, with an
-    anchor by the same rule (the export's references, and answers found through `Trusted.info`); face from their own
-    night's table; not probes, no body.
+  - **Earlier checked pictures**: every sighting of the facility before `day`, however old, with an anchor or an
+    unlisted mark by the same rules: the export's references, answers found through `Trusted.info`, and the kept answers
+    (`kept`, below) for pictures neither of the two covers; face from their own night's table, one night's table in
+    memory at a time; not probes, no body.
   - **Earlier nights**: `earlier_items` with `confirmed` = every human check (all answers, "not on the list"
     included, and reviewed staff labels), `touched` = pictures with any overlay in `overlays[night]` plus pictures
     answered "can't tell", `skip_days` = nights whose `overlays` entry is `None`, `capture_ts` from `overlays`.
@@ -571,7 +646,7 @@ activated, as now.
     `MachineLabel(state="known", relation=` `"agree"` when the board's `known` name is that person, `"relabel"` when
     it is someone else, else `"promote"` `, person_key=key, person_id=` the facility's id for that key `, via=` the
     answer's via `, confidence=score, margin=None, face_sim=` score when via face `, body_sim=` score when via body
-    `, evidence={"reason", "floor", "others"})`. A probe with a human overlay gets its row in the file like any other;
+    `, evidence={"reason", "floor", "others"} `, plus `"lead"` when F7 compared the face `)`. A probe with a human overlay gets its row in the file like any other;
     the run never pushes it (unchanged rule of `run.py`).
   - **No visitor rule** (owner 2026-12-21, plan decision 48; it replaces the rule of 2026-12-18, #196, plan decision
     44, which held back a face name below a score of 0.36 on a picture the board called a stranger). A picture the board
@@ -581,6 +656,32 @@ activated, as now.
     picture (the 23 "someone else" answers, and the 13 board-stranger pictures of 2026-12-11..17 that nobody renamed),
     and removing it added 2 face names over 37 nights. The summary's `face_groups` carry `own_bar` and `own_bar_hard`
     next to the floors; a row's `evidence["floor"]` is the naming bar the name cleared.
+- **Kept answers (#227), `src/vbb_reid_server/kept_answers.py`.** What people answered in the app about this facility's
+  pictures, kept in `<verify root>/kept_answers_<facility>.json`: picture id -> day, person id (or none = "not on the
+  list") and time. Files only; the run does the pulling.
+  - Why a file: `worker/references/pull` returns names, not "not on the list" marks, and a longer window makes it slow
+    (first page at DHW, 2026-12-25: 7 s from 12-01, 17 s for the 60 days, more than 25 s from 06-01; the client gives up
+    after 30 s).
+  - Every run reads the names of the last `window_days` days (as before) and the marks of the `NIGHTS` last nights, the
+    night itself included: people answer a picture within 6 days (all 8,906 names of both sites up to 2026-12-25), and
+    the app's own list reaches back 7 days. Up to `CATCH_UP` older nights that were never read are read on top, newest
+    first, so a new site or a machine that was off fills up by itself. The first failed pull ends the reading; the
+    missing nights are read on a later run.
+  - What was read now replaces what was kept: inside the window a name that is no longer returned was taken off by
+    someone, and a picture whose new name nobody looked at gives no example.
+  - A file that is damaged or gone falls back to the previous night's copy (`.prev`). When both are unusable the run goes
+    on with the backend's window, reports `kept answers: not readable` as a guard line and leaves the file for repair. To
+    start again on purpose, move both files away.
+  - **Known limits.** (1) A correction of a whole person in a room also changes that room's older pictures
+    (`PersonRoomForgetHelper::settleRoomRelabel`). Beyond the window the machine does not see it and keeps the old
+    answers. No such change of a picture older than 6 days has happened up to 2026-12-25; the backend could close the
+    gap with a "changed since" option on the pull. (2) When two records of one person are merged, the pictures older than
+    the window still carry the old id. The merge is followed while the roster lists it; otherwise they give no example.
+    (3) If the backend ever starts to delete old sightings, the rule "no longer returned = taken off" must change first.
+    (4) The faces stay in the face cache (`emb/face`), which `prune` no longer deletes. After a change of the face model
+    or of the cache format, the pictures older than the window have no face until they are embedded again. (5) A damaged
+    face table of an old night gives no examples and no warning, and the run goes on. Inside the window it still stops the
+    run, as before (`embed_missing` reads it).
 - **W3. `run_night`.** Pulls each earlier night of the look-back (`BackendClient.pull_sightings`; a failed pull is
   `None`), calls `regroup_night`, and pushes relabels as names: the forcing of `allow_relabel` off goes. It writes
   the same files as now (labels CSV with the same columns, `label_check` empty; staff CSV; run JSON). The run JSON
@@ -596,8 +697,9 @@ activated, as now.
   and models files as office-linaro; 01:30 Taiwan; `refs.json` built once with `verify-refs` for facility 5; its page
   server on port 8771, loopback only. Installing the line and the page server is the owner's call.
 - **W6. `run` options.** `--earlier-nights N` (default 0 = off, plan decision 49) and `--earlier-test-runs`, which also
-  tells the stranger step to read dry runs as earlier nights: DHW needs it whatever N is. With N = 0 the run pulls no
-  earlier night itself, and the stranger step pulls the nights of its own window.
+  tells the stranger step to read dry runs as earlier nights: DHW needs it whatever N is. With N = 0 the run pulls
+  earlier nights only for the kept answers, and hands the last nights' rows to the stranger step, which reads the same
+  nights.
 - **W7. Reference pictures for a check page from the backend** (DHW has no offline export and no one-at-a-time
   answers). `verify-refs --from-backend` (with `--backend`, `--token-file`, `--facility`, `--day`, `--emb`,
   `--face-model`, `--per-person`, `--out`) builds `refs.json` from `export_from_backend` over the reference window:
@@ -611,7 +713,7 @@ activated, as now.
   colored box"). With `--from-backend`, a roster person who gets no confirmed reference picture gets up to
   `per_person` pictures under the **board's** name instead, never the sorter's (the page measures the sorter, and its
   own names as references would let it grade itself):
-  - candidates: the facility's sightings of the last `--board-days` days (default 14, the face cache's retention),
+  - candidates: the facility's sightings of the last `--board-days` days (default 14),
     pulled with `pull_sightings`, whose board name is that person, with no human overlay of any kind, an uploaded
     picture, and exactly one face (the same one-face check);
   - ranked by face quality (the raw feature norm of the cached face), best first; one picture per day in turn, as

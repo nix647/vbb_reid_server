@@ -14,12 +14,16 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from helpers import basis, near, write_face_cache
-from test_v020 import DAY, NOW, ROSTER, TOKEN, FakeBackend, _night, _probe, _run, ms
+from helpers import FACE_ID, basis, near, write_face_cache
+from test_v020 import DAY, NOW, ROSTER, TOKEN, FakeBackend, _night, _probe, _ref, _run, client_for, ms
+from vbb_reid_server import kept_answers
 from vbb_reid_server.cli import build_parser, cmd_run
+from vbb_reid_server.decide import Thresholds
+from vbb_reid_server.pipeline import RefPolicy
+from vbb_reid_server.quality import QualityPolicy
 from vbb_reid_server.regroup import Params
 from vbb_reid_server.regroup_inputs import EarlierPolicy
-from vbb_reid_server.run import Guards, guard_failures
+from vbb_reid_server.run import Guards, guard_failures, run_night
 from vbb_reid_server.shadow import LABEL_FIELDS
 from vbb_reid_server.verify import IMAGE_PREFIX, build_night
 
@@ -543,7 +547,8 @@ def test_a_real_run_asks_the_stranger_step_to_write_and_passes_the_test_runs_opt
     _run(tmp_path, fake, verify_root=_verify_root(tmp_path), earlier=EarlierPolicy(test_runs=True))
     (_, _, kw), = seen
     assert kw["write"] is True and kw["nights"] == 7 and kw["test_runs"] is True
-    assert kw["pulled"] == {}  # no earlier night for the names: the stranger step pulls its own window
+    # no earlier night for the names: what the stranger step gets is the recent nights the kept answers read
+    assert set(kw["pulled"]) == {f"2026-10-{d}" for d in range(14, 20)}
 
 
 def test_without_a_verify_root_the_stranger_step_is_never_called(tmp_path, monkeypatch):
@@ -721,3 +726,175 @@ def test_the_run_command_passes_the_stranger_options_on(tmp_path, monkeypatch):
     cmd_run(_run_args(tmp_path))  # a namespace without the options: the defaults
     cmd_run(_run_args(tmp_path, strangers_only=True, stranger_nights=3))
     assert [(k["strangers_only"], k["stranger_nights"]) for k in seen] == [(False, 7), (True, 3)]
+
+
+# kept answers and "not on the list" marks in the run -------------------------------------------------------------
+
+
+def _nights_asked(fake):
+    """The days the run asked sightings for, in order (the first page of each pull)."""
+    return [c[1]["day"] for c in fake.calls if c[0] == "worker/sightings/pull" and not c[1]["cursor"]]
+
+
+def _run_on(tmp_path, fake, day, *, log=lambda *a: None, **kw):
+    """``_run`` for any night and log."""
+    th = Thresholds(face_sim=0.40, face_margin=0.05, face_q_min=0.0, min_face_norm=14.0, body_enabled=False)
+    start = ms(*map(int, day.split("-")), 23) + 3 * 3_600_000
+    return run_night(client_for(fake), 3, day, th=th, quality=QualityPolicy(), policy=RefPolicy(max_refs=50),
+                     emb_root=tmp_path / "emb", out_dir=tmp_path / "out", face_id=FACE_ID, worker_id="gpu-ubun",
+                     now_ms=lambda: start, log=log, **kw)
+
+
+def _look_alike_night(tmp_path, marked_day=PRIOR):
+    """pA and pB with eight checked pictures each on 10-18. Tonight's q1 is somebody who looks like pA and is not on the
+    list (0.85 of pA's direction, 0.45 of their own); three pictures of them are marked so on ``marked_day``. Exact
+    vectors, every picture with a direction of its own for the rest. Run it with ``min_impostors=5``."""
+    rest = iter(range(4, 32))
+
+    def face(sid, axis, along, own=0.0):
+        v = np.zeros(32, dtype=np.float32)
+        v[axis], v[2], v[next(rest)] = along, own, np.sqrt(1 - along**2 - own**2)
+        return sid, 0, v, 0.9, 80.0
+
+    cosines = [0.95, 0.93, 0.91, 0.89, 0.87, 0.85, 0.83, 0.81]
+    people = (("pA", 0), ("pB", 1))
+    write_face_cache(tmp_path / "emb", "3", "2026-10-18",
+                     [face(f"r{who}{i}", axis, c) for who, axis in people for i, c in enumerate(cosines)])
+    write_face_cache(tmp_path / "emb", "3", marked_day, [face(f"n{i}", 0, 0.85, 0.45) for i in range(3)])
+    write_face_cache(tmp_path / "emb", "3", DAY, [face("q1", 0, 0.85, 0.45)])
+    refs = [_ref(f"r{who}{i}", who, ms(2026, 10, 18, 9) + i * 1000, reviewed=True)
+            for who, _ in people for i in range(len(cosines))]
+    marked = ms(*map(int, marked_day.split("-")), 9)
+    sightings = [_probe("q1", ms(2026, 10, 20, 9))] + [
+        _probe(f"n{i}", marked + i * 1000, _day=marked_day, human_labeled=True, human_state="stranger",
+               human_reviewed=True) for i in range(3)]
+    return FakeBackend(sightings, refs, ROSTER)
+
+
+def test_a_later_run_names_a_person_from_the_kept_answers_once_the_backend_no_longer_returns_their_pictures(tmp_path):
+    fake = _night(tmp_path)
+    root = _verify_root(tmp_path)
+    _run(tmp_path, fake, verify_root=root)
+    data = json.loads((root / "kept_answers_3.json").read_text())
+    assert Counter(r["person_id"] for r in data["answers"].values()) == {"pA": 35, "pB": 35}
+    assert {"2026-10-18", DAY} <= set(data["nights"])
+
+    later = "2026-12-25"  # the pictures of 10-18 are older than the 60 days asked for
+    fake.sightings.append(_probe("late1", ms(2026, 12, 25, 9), _day=later))
+    write_face_cache(tmp_path / "emb", "3", later,
+                     [("late1", 0, near(basis(0), 0.02, np.random.default_rng(4)), 0.9, 80.0)])
+    fake.calls.clear()
+    out = _run_on(tmp_path, fake, later, verify_root=root)
+    assert fake.runs[out["run_id"]]["status"] == "done"
+    assert [(r["sighting_id"], r["person_id"]) for r in _pushed_rows(fake)] == [("late1", "pA")]
+
+    for f in root.glob("kept_answers_*"):
+        f.unlink()
+    fake.calls.clear()
+    _run_on(tmp_path, fake, later, verify_root=root)
+    assert _pushed_rows(fake) == []  # without the kept file there is nobody to compare with
+
+
+def test_a_not_on_the_list_mark_of_an_earlier_night_takes_a_wrong_name_back(tmp_path):
+    fake = _look_alike_night(tmp_path)
+    _run(tmp_path, fake, params=Params(min_impostors=5))  # no verify root: the marks are never read
+    assert [(r["sighting_id"], r["person_id"]) for r in _pushed_rows(fake)] == [("q1", "pA")]
+    fake.calls.clear()
+    out = _run(tmp_path, fake, params=Params(min_impostors=5), verify_root=_verify_root(tmp_path))
+    assert _pushed_rows(fake) == [] and fake.runs[out["run_id"]]["status"] == "done"
+    assert out["regroup"]["reasons"]["not_listed"] == 1 and out["regroup"]["unlisted"] == 3
+
+
+def test_a_dry_run_reads_the_kept_file_and_the_earlier_nights_and_writes_nothing(tmp_path):
+    fake = _look_alike_night(tmp_path, marked_day="2026-10-05")
+    root = _verify_root(tmp_path)
+    marks = {f"n{i}": kept_answers.Answer("2026-10-05", None, 0) for i in range(3)}
+    kept_answers.save(root, "3", kept_answers.Kept(marks, frozenset({"2026-10-05"})))  # read before: not pulled again
+    before = (root / "kept_answers_3.json").read_bytes()
+    out = _run(tmp_path, fake, params=Params(min_impostors=5), verify_root=root, dry_run=True)
+    assert out["regroup"]["reasons"]["not_listed"] == 1  # only the file knows the marks
+    assert PRIOR in _nights_asked(fake) and "2026-10-05" not in _nights_asked(fake)
+    assert (root / "kept_answers_3.json").read_bytes() == before
+    assert not (root / "kept_answers_3.json.prev").exists()
+
+
+def test_the_first_failed_pull_ends_the_reading_and_the_run_finishes_as_done(tmp_path, monkeypatch):
+    from test_v020 import Refused
+    fake = _night(tmp_path)
+    real = fake._worker_sightings_pull
+
+    def pull(p):
+        if p["day"] == "2026-10-18":
+            raise Refused("backend busy")
+        return real(p)
+    fake._worker_sightings_pull = pull
+    _stranger_night(monkeypatch)  # replaced: every pull below is the names' or the kept answers'
+    root = _verify_root(tmp_path)
+    out = _run(tmp_path, fake, verify_root=root)
+    assert _nights_asked(fake) == [DAY, PRIOR, "2026-10-18"]  # newest first, nothing after the failure
+    assert fake.runs[out["run_id"]]["status"] == "done" and out["guard_failures"] == []
+    assert set(json.loads((root / "kept_answers_3.json").read_text())["nights"]) == {PRIOR, DAY}
+
+
+def test_a_damaged_kept_file_gives_a_guard_line_stays_as_it_was_and_the_names_are_pushed(tmp_path):
+    fake = _night(tmp_path)
+    root = _verify_root(tmp_path)
+    (root / "kept_answers_3.json").write_bytes(b'{"schema": 1, "ans')
+    out = _run(tmp_path, fake, verify_root=root)
+    assert out["guard_failures"] == ["kept answers: not readable"]
+    run = fake.runs[out["run_id"]]
+    assert run["status"] == "done" and run["counts"]["guard_failures"] == 1
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+    assert (root / "kept_answers_3.json").read_bytes() == b'{"schema": 1, "ans'
+    assert not (root / "kept_answers_3.json.prev").exists()
+
+
+def test_a_kept_file_that_cannot_be_saved_gives_a_guard_line_and_the_names_are_pushed(tmp_path, monkeypatch):
+    def full_disk(*a):
+        raise OSError("no space left on device")
+    monkeypatch.setattr(kept_answers, "save", full_disk)
+    fake = _night(tmp_path)
+    out = _run(tmp_path, fake, verify_root=_verify_root(tmp_path))
+    assert out["guard_failures"] == ["kept answers: not saved"]
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+
+
+def test_any_other_failure_of_the_kept_answers_is_a_guard_line_without_the_token_and_the_names_go_on(
+        tmp_path, monkeypatch):
+    def boom(*a):
+        raise RuntimeError(f"boom {TOKEN}")
+    monkeypatch.setattr(kept_answers, "updated", boom)
+    fake = _night(tmp_path)
+    lines = []
+    out = _run_on(tmp_path, fake, DAY, log=lines.append, verify_root=_verify_root(tmp_path))
+    assert out["guard_failures"] == ["kept answers: failed: RuntimeError"]
+    assert [r["sighting_id"] for r in _pushed_rows(fake)] == ["q1"]
+    assert any("boom ***" in line for line in lines) and not any(TOKEN in line for line in lines)
+
+
+def test_the_stranger_step_gets_the_six_recent_nights_rows_and_none_of_those_is_pulled_twice(tmp_path, monkeypatch):
+    fake = _night(tmp_path)
+    fake.sightings.append(_probe("y1", ms(2026, 10, 19, 9), _day=PRIOR))
+    seen = []
+    _stranger_night(monkeypatch, seen=seen)
+    _run(tmp_path, fake, verify_root=_verify_root(tmp_path), earlier=EarlierPolicy(nights=7))
+    (_, _, kw), = seen
+    recent = [f"2026-10-{d}" for d in range(19, 13, -1)]
+    assert set(kw["pulled"]) == {*recent, "2026-10-13"}  # 10-13: the earlier names look seven nights back
+    assert [r["sighting_id"] for r in kw["pulled"][PRIOR]] == ["y1"]
+    assert [_nights_asked(fake).count(d) for d in recent] == [1] * 6
+
+
+def test_without_a_verify_root_no_earlier_night_is_read_and_no_kept_file_is_written(tmp_path):
+    fake = _night(tmp_path)
+    out = _run(tmp_path, fake)
+    assert pulled_days(fake) == [DAY] and out["guard_failures"] == []
+    assert not list(tmp_path.rglob("kept_answers*"))
+
+
+def test_a_run_whose_verify_root_does_not_exist_yet_writes_the_kept_file_and_no_kept_answers_guard_line(tmp_path):
+    fake = _night(tmp_path)
+    root = tmp_path / "new_site" / "verify"
+    out = _run(tmp_path, fake, verify_root=root)
+    assert (root / "kept_answers_3.json").is_file()
+    assert not [g for g in out["guard_failures"] if g.startswith("kept answers")]

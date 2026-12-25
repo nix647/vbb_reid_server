@@ -508,7 +508,9 @@ def test_the_floor_is_the_higher_of_the_counted_and_the_fitted_estimate():
 @pytest.mark.parametrize("bad", [dict(fmr=0), dict(fmr=1), dict(fmr=-0.1), dict(fmr=float("nan")), dict(min_core=0),
                                  dict(min_core=1), dict(dup_share=0), dict(dup_share=1.5), dict(dup_share=-0.1),
                                  dict(min_anchors=0), dict(min_impostors=0), dict(rounds=0), dict(body_topk=0),
-                                 dict(hard_share=1.0), dict(hard_share=-0.1), dict(hard_share=float("nan"))])
+                                 dict(hard_share=1.0), dict(hard_share=-0.1), dict(hard_share=float("nan")),
+                                 dict(unlisted_share=0), dict(unlisted_share=0.5), dict(unlisted_share=-0.1),
+                                 dict(unlisted_share=float("nan")), dict(unlisted_topk=0)])
 def test_bad_params_raise(bad):
     with pytest.raises(ValueError):
         Params(**bad)
@@ -1170,7 +1172,8 @@ class _OwnWorld:
     def __init__(self):
         self.items, self.k = [], 10  # axes 0, 1, 2 are the people; axes from 10 up are one noise axis per picture
 
-    def add(self, tag, axis, cs, *, weak=None, anchor=None, quality=None, also=None):
+    def add(self, tag, axis, cs, *, weak=None, anchor=None, quality=None, also=None, probe=True, unlisted=False,
+            body=None):
         """Pictures at the cosines ``cs`` from person axis ``axis``; ``also`` adds a fixed share of other axes."""
         sids = []
         for j, c in enumerate(cs):
@@ -1181,7 +1184,8 @@ class _OwnWorld:
             v[self.k] = np.sqrt(1 - sum(x * x for x in v[:10]))
             self.k += 1
             q = quality[j] if isinstance(quality, list) else quality
-            self.items.append(Item(f"{tag}{j:02d}", True, weak, anchor, v, None, q))
+            b = None if body is None else CLOTHES[body]
+            self.items.append(Item(f"{tag}{j:02d}", probe, weak, anchor, v, b, q, unlisted))
             sids.append(f"{tag}{j:02d}")
         return sids
 
@@ -1399,3 +1403,227 @@ def test_cleaning_is_not_judged_by_the_own_bar_only_the_final_names_are():
     # pinned from the run before the own bar existed: the members of each group after cleaning, and the rounds
     assert [res.face_groups[p].n_members for p in "ABC"] == [40, 40, 40]
     assert res.rounds == 4
+
+
+# F7: the last check, against pictures a human said are not on the list ---------------------------------------------
+# The exact worlds again. LOOKALIKE with cosine 0.8 to A's axis is somebody who is not on the list and looks like A:
+# that much of A and 0.5 of their own.
+
+LOOKALIKE = {3: 0.5}
+
+
+def _checked_world(bodies=False):
+    """A, B and C with 10 human-checked pictures each (anchors): A's spread as CS_A, B's and C's all at 0.9."""
+    w = _OwnWorld()
+    for tag, axis, cs in (("a", 0, CS_A), ("b", 1, [0.9] * 10), ("c", 2, [0.9] * 10)):
+        w.add(tag, axis, cs, anchor=tag.upper(), body=tag.upper() if bodies else None)
+    return w
+
+
+def _mark(w, tag, axis, cs, also=None):
+    """Pictures a human said show nobody on the list; they ask for no answer."""
+    return w.add(tag, axis, cs, also=also, probe=False, unlisted=True)
+
+
+def test_a_face_nearer_to_marked_pictures_than_to_the_persons_own_is_refused_and_keeps_score_and_floor():
+    w = _checked_world()
+    w.add("x", 0, [0.8], also=LOOKALIKE)
+    before = regroup(w.items, OWNP).names["x00"]
+    assert (before.person, before.via, before.reason, before.lead) == ("A", "face", "named", None)
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    _mark(w, "far", 4, [0.9])  # like nobody: only the nearest three of the marked pictures count
+    res = regroup(w.items, OWNP)
+    n = res.names["x00"]
+    assert (n.person, n.via, n.reason, n.others) == (None, None, "not_listed", ("A",))
+    assert (n.score, n.floor) == (before.score, before.floor)
+    # the nearest three own pictures: cosines .95 .93 .91, times its own .8; the nearest three marked: .8*.8 + .5*.5
+    assert n.lead == pytest.approx(0.8 * 0.93 - 0.89)
+    assert res.face_groups["A"].lead_bar == 0.0 and res.n_unlisted == 4
+    assert res.face_groups["B"].lead_bar is None  # no face name of B: nothing compared
+
+
+def test_a_face_like_the_persons_own_pictures_keeps_its_name_with_marked_pictures_around():
+    w = _checked_world()
+    w.add("hi", 0, [0.92])
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    n = regroup(w.items, OWNP).names["hi00"]
+    assert (n.person, n.via, n.reason, n.others) == ("A", "face", "named", ())
+    assert n.lead == pytest.approx(0.92 * 0.93 - 0.92 * 0.8)
+
+
+def test_a_person_whose_own_pictures_are_near_marked_ones_gets_a_bar_below_zero_and_keeps_the_names():
+    w = _checked_world()
+    sids = w.add("p", 0, [0.92, 0.9, 0.88, 0.86])
+    _mark(w, "u", 0, [0.95] * 3)  # A was marked "not on the list" before being registered
+    res = regroup(w.items, OWNP)
+    assert [res.names[s].person for s in sids] == ["A"] * 4
+    assert all(res.names[s].lead < 0 for s in sids)  # a bar of 0 would refuse every one
+    # the own pictures' leads, lowest first: .95 * (.91 - .95) = -.038, then .93 * (2.75/3 - .95) = -.031; the 10%
+    # quantile of ten is 0.9 of the way from the lowest to the next
+    assert res.face_groups["A"].lead_bar == pytest.approx(-0.038 + 0.9 * 0.007)
+
+
+def test_a_face_with_a_lead_above_zero_is_kept_though_every_own_picture_leads_by_more():
+    w = _checked_world()
+    w.add("p", 0, [0.8], also={3: 0.15})  # a little like the look-alike
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    n = res.names["p00"]
+    assert n.lead == pytest.approx(0.8 * 0.93 - (0.64 + 0.5 * 0.15))  # 0.029
+    own = [c * (np.mean(sorted(CS_A[:i] + CS_A[i + 1:])[-3:]) - 0.8) for i, c in enumerate(CS_A)]
+    assert 0 < n.lead < min(own)
+    assert (n.person, n.reason, res.face_groups["A"].lead_bar) == ("A", "named", 0.0)
+
+
+def test_a_face_leading_by_exactly_the_bar_is_kept_and_one_leading_by_less_is_refused():
+    """3-4-5 vectors, so two pictures of the same make have the same similarities to the last bit."""
+    axis_of_its_own = iter(range(10, DIM))
+
+    def pic(sid, axis, along, across, **kw):
+        v = np.zeros(DIM)
+        v[axis], v[next(axis_of_its_own)] = along, across
+        return Item(sid, kw.get("probe", True), None, kw.get("anchor"), v, None, unlisted=kw.get("unlisted", False))
+
+    items = [pic(f"{p}{i}", axis, 3, 4, anchor=p) for axis, p in enumerate("AB") for i in range(10)]
+    items += [pic(f"u{i}", 1, 4, 3, probe=False, unlisted=True) for i in range(3)]  # B was once marked
+    items += [pic("same", 1, 3, 4), pic("under", 1, 4, 3)]
+    res = regroup(items, OWNP)
+    bar = res.face_groups["B"].lead_bar
+    assert bar == pytest.approx(0.6 * 0.6 - 0.6 * 0.8)
+    same, under = res.names["same"], res.names["under"]
+    assert same.lead == bar and (same.person, same.reason) == ("B", "named")
+    assert under.lead == pytest.approx(0.8 * 0.6 - 0.8 * 0.8) and under.lead < bar
+    assert (under.person, under.reason, under.others) == (None, "not_listed", ("B",))
+
+
+def test_each_persons_bar_is_measured_on_that_persons_own_pictures():
+    w = _checked_world()
+    w.add("pa", 0, [0.9])
+    w.add("pb", 1, [0.9])
+    _mark(w, "ua", 0, [0.95] * 3)
+    _mark(w, "ub", 1, [0.95] * 3)
+    res = regroup(w.items, OWNP)
+    assert res.face_groups["A"].lead_bar == pytest.approx(-0.038 + 0.9 * 0.007)
+    assert res.face_groups["B"].lead_bar == pytest.approx(0.9 * (0.9 - 0.95))
+
+
+def test_a_refused_face_is_not_named_by_clothes_and_every_other_answer_is_as_without_the_check():
+    w = _checked_world(bodies=True)
+    w.add("x", 0, [0.8], also=LOOKALIKE, body="A")
+    w.add("hi", 0, [0.92], body="A")
+    w.add("lo", 0, [0.5], body="A")  # under A's own bar: the clothes may name it
+    w.add("pb", 1, [0.92], body="B")
+    w.items.append(Item("nf", True, None, None, None, CLOTHES["A"]))  # no face at all
+    base = regroup(w.items, OWNP)
+    assert base.names["lo00"].via == base.names["nf"].via == "body"  # the clothes are at work
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    x = res.names["x00"]
+    assert (x.person, x.via, x.reason) == (None, None, "not_listed")
+    assert res.body_groups == base.body_groups  # the refused face had already taught the clothes
+
+    def rest(r):
+        return {s: replace(n, lead=None) for s, n in r.names.items() if s != "x00"}
+    assert rest(res) == rest(base)
+    assert {s for s, n in res.names.items() if n.lead is not None} == {"x00", "hi00", "pb00"}
+
+
+def test_marked_non_probes_change_no_group_report_but_the_lead_bar_and_get_no_answer():
+    w = _OwnWorld()
+    w.add("a", 0, CS_A, anchor="A", quality=list(range(1, 11)))
+    w.add("b", 1, [0.9] * 10, anchor="B", quality=list(range(11, 21)))
+    w.add("c", 2, [0.9] * 10, anchor="C", quality=list(range(21, 31)))
+    w.add("hi", 0, [0.92], quality=20.0)
+    base = regroup(w.items, OWNP)
+    # a weak name and a very unclear face: either would move a group or the quality cut, if these took part
+    marks = w.add("u", 0, [0.8] * 10, also=LOOKALIKE, weak="A", quality=0.5, probe=False, unlisted=True)
+    res = regroup(w.items, OWNP)
+    assert res.n_unlisted == 10 and res.face_groups["A"].lead_bar is not None
+    assert {k: replace(g, lead_bar=None) for k, g in res.face_groups.items()} == base.face_groups
+    assert not set(marks) & set(res.names)
+
+
+def test_with_fewer_marked_faces_than_unlisted_topk_nothing_is_compared():
+    w = _checked_world()
+    w.add("x", 0, [0.8], also=LOOKALIKE)
+    _mark(w, "u", 0, [0.8] * 2, also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    n = res.names["x00"]
+    assert (n.person, n.reason, n.lead) == ("A", "named", None)
+    assert (res.face_groups["A"].lead_bar, res.n_unlisted) == (None, 2)
+    assert regroup(w.items, replace(OWNP, unlisted_topk=2)).names["x00"].reason == "not_listed"
+
+
+@pytest.mark.parametrize("pictures, expect", [(1, ("A", "named", None)), (2, (None, "not_listed", 0.0))])
+def test_a_person_is_compared_only_with_two_own_checked_pictures_or_more(pictures, expect):
+    w = _own_abc()  # weak names, so that one checked picture is enough for a group
+    w.add("an", 0, [0.9] * pictures, anchor="A")
+    w.add("x", 0, [0.8], also=LOOKALIKE)
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    n = res.names["x00"]
+    assert (n.person, n.reason, res.face_groups["A"].lead_bar) == expect
+    assert (n.lead is None) == (pictures == 1)
+
+
+def test_a_marked_probe_is_answered_and_not_compared_with_itself():
+    w = _checked_world()
+    w.add("x", 0, [0.8], also=LOOKALIKE, unlisted=True)
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    n = res.names["x00"]
+    assert res.n_unlisted == 4 and (n.person, n.reason) == (None, "not_listed")
+    assert n.lead == pytest.approx(0.8 * 0.93 - 0.89)  # with itself among them the nearest three would mean 0.927
+
+
+def test_the_mark_on_a_picture_with_a_humans_name_is_ignored():
+    w = _checked_world()
+    w.add("x", 0, [0.8], also=LOOKALIKE)
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    plain = [replace(it, probe=False) if it.anchor is not None else it for it in w.items]
+    marked = [replace(it, unlisted=True) if it.anchor is not None else it for it in plain]
+    res = regroup(marked, OWNP)
+    assert res == regroup(plain, OWNP)
+    assert (res.n_unlisted, res.face_groups["A"].n_anchor, res.names["x00"].reason) == (3, 10, "not_listed")
+
+
+def test_marked_pictures_without_a_usable_face_are_not_compared_with():
+    w = _checked_world()
+    w.add("x", 0, [0.8], also=LOOKALIKE)
+    _mark(w, "u", 0, [0.8] * 2, also=LOOKALIKE)
+    bad = [None, np.full(DIM, np.nan), np.zeros(DIM), np.array([]), np.ones((4, 4))]
+    w.items += [Item(f"bad{k}", False, None, None, v, None, unlisted=True) for k, v in enumerate(bad)]
+    res = regroup(w.items, OWNP)
+    assert res.n_unlisted == 2 and res.names["x00"].reason == "named"
+    _mark(w, "third", 0, [0.8], also=LOOKALIKE)
+    res = regroup(w.items, OWNP)
+    assert res.n_unlisted == 3 and res.names["x00"].reason == "not_listed"
+
+
+def test_the_check_gives_the_same_result_for_any_order_of_the_items_and_any_block_size(monkeypatch):
+    w = _checked_world()
+    w.add("hi", 0, [0.92, 0.9, 0.88])
+    w.add("p", 1, [0.92])
+    w.add("x", 0, [0.8], also=LOOKALIKE, unlisted=True)  # the fourth of A's face names: in the second block of three
+    _mark(w, "u", 0, [0.8] * 3, also=LOOKALIKE)
+    _mark(w, "v", 1, [0.95] * 3)
+
+    def said(r):
+        return {s: (n.person, n.reason) for s, n in r.names.items()}
+
+    def leads(r):
+        return {s: n.lead for s, n in r.names.items() if n.lead is not None}
+
+    def bars(r):
+        return {k: g.lead_bar for k, g in r.face_groups.items() if g.lead_bar is not None}
+
+    base = regroup(w.items, OWNP)
+    assert {n.reason for n in base.names.values()} >= {"named", "not_listed"} and set(bars(base)) == {"A", "B"}
+    for block in (3, 512):
+        monkeypatch.setattr("vbb_reid_server.regroup.BLOCK", block)
+        for seed in (1, 2, 3):
+            shuffled = list(w.items)
+            np.random.default_rng(seed).shuffle(shuffled)
+            res = regroup(shuffled, OWNP)
+            assert said(res) == said(base)
+            assert leads(res) == pytest.approx(leads(base)) and bars(res) == pytest.approx(bars(base))

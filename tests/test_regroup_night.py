@@ -16,12 +16,14 @@ import numpy as np
 import pytest
 from helpers import FACE_ID, basis, near, sighting, unit, write_face_cache
 from vbb_reid_server.data import Export, Person
+from vbb_reid_server.embed import load_face
 from vbb_reid_server.pipeline import RefPolicy, Workspace
 from vbb_reid_server.quality import QualityPolicy
 from vbb_reid_server.regroup import Params
 from vbb_reid_server.regroup_inputs import EarlierPolicy
-from vbb_reid_server.regroup_night import build_items, regroup_night
-from vbb_reid_server.vetting import Trusted, load_trusted
+from vbb_reid_server.regroup_night import _Faces, build_items, regroup_night
+from vbb_reid_server.verify import removed_path
+from vbb_reid_server.vetting import Trusted, VetPolicy, load_trusted
 
 TZ = ZoneInfo("Asia/Shanghai")
 FAC, DAY, EARLY = "3", "2026-10-20", "2026-10-18"
@@ -198,8 +200,8 @@ def test_every_probe_is_an_item_with_its_face_norm_and_body(w):
 # earlier confirmed pictures ----------------------------------------------------------------------------------------
 
 
-def test_earlier_confirmed_pictures_inside_the_window_are_anchors_with_their_own_nights_faces(w):
-    w.add("old", "2026-07-01", 0, human_state="known", human_pid="pA", reviewed=True, corrected_ts=BEFORE)  # window
+def test_earlier_confirmed_pictures_however_old_are_anchors_with_their_own_nights_faces(w):
+    w.add("old", "2026-07-01", 0, human_state="known", human_pid="pA", reviewed=True, corrected_ts=BEFORE)  # months
     w.add("other_fac", EARLY, 0, facility="2", human_state="known", human_pid="pA", reviewed=True,
           corrected_ts=BEFORE)
     w.add("offroster", EARLY, 0, human_state="known", human_pid="pZ", reviewed=True, corrected_ts=BEFORE)
@@ -216,11 +218,12 @@ def test_earlier_confirmed_pictures_inside_the_window_are_anchors_with_their_own
                                                  "ghosted": (FAC, EARLY, BEFORE), "ghost": (FAC, EARLY, BEFORE)}))
     got = by_sid(items)
     earlier = {s: i for s, i in got.items() if not i.probe}
-    assert sorted(earlier) == sorted([f"c{p}{i}" for p in ("pA", "pB") for i in range(8)] + ["answered", "ghosted"])
+    assert sorted(earlier) == sorted([f"c{p}{i}" for p in ("pA", "pB") for i in range(8)]
+                                     + ["answered", "ghosted", "old"])
     assert all(i.anchor is not None and i.body is None and i.face is not None for i in earlier.values())
     assert earlier["answered"].anchor == "pB" and earlier["cpA0"].anchor == "pA" and earlier["ghosted"].anchor == "pA"
-    assert earlier["cpA0"].face_quality == 20.0
-    assert not any(i.probe for s, i in got.items() if s.startswith("c")) and "old" not in earlier
+    assert earlier["cpA0"].face_quality == 20.0 and earlier["old"].anchor == "pA"
+    assert not any(i.probe for s, i in got.items() if s.startswith("c"))
 
 
 # rows -------------------------------------------------------------------------------------------------------------
@@ -362,3 +365,161 @@ def test_a_picture_the_board_called_a_stranger_is_named_by_the_same_rule_as_any_
     assert set(groups) == {"pA", "pB"}
     assert all(g["own_bar"] is not None and "own_bar_hard" in g for g in groups.values())
     json.dumps(out["summary"], allow_nan=False)
+
+
+# pictures that are not on the list, and the kept answers ----------------------------------------------------------
+
+OLD_DAY = "2026-07-01"  # before the reference window of DAY
+
+
+def unexported(w, sid, day, axis):
+    """A picture the export does not hold; its face is still in that night's cache."""
+    w.faces.setdefault(day, []).append((sid, 0, near(basis(axis), 0.05, w.rng), 0.9, 80.0))
+
+
+def kept_of(**rows):
+    """Kept answers as the run passes them on: sid -> (day, person id or None, saved at ms[, facility])."""
+    return Trusted({sid: r[1] for sid, r in rows.items()},
+                   info={sid: (r[3] if len(r) > 3 else FAC, r[0], r[2]) for sid, r in rows.items()})
+
+
+def items_of(w, **kw):
+    return by_sid(build_items(w.build(), FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(), **kw)[0])
+
+
+def test_only_a_not_on_the_list_said_by_someone_who_looked_before_the_cutoff_makes_a_picture_unlisted(w):
+    for day, tag in ((DAY, "t"), (EARLY, "e")):
+        for kind in ("seen", "removed", "offroster"):
+            w.add(f"{kind}_{tag}", day, 0, human_state="stranger", reviewed=True)
+        w.add(f"unseen_{tag}", day, 0, human_state="stranger")  # nobody looked at this picture
+        w.add(f"page_{tag}", day, 0)
+        w.add(f"late_{tag}", day, 0)
+    said = {"page": (None, BEFORE), "removed": (None, BEFORE), "offroster": ("pZ", BEFORE), "late": (None, AFTER)}
+    nights = (("t", DAY), ("e", EARLY))
+    trusted = Trusted({f"{k}_{t}": person for k, (person, _) in said.items() for t, _ in nights},
+                      info={f"{k}_{t}": (FAC, day, at) for k, (_, at) in said.items() for t, day in nights},
+                      not_them={"removed_t", "removed_e"})
+    items, nobody = build_items(w.build(), FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(), trusted=trusted)
+    got = by_sid(items)
+    assert {s for s, i in got.items() if i.unlisted} == {"seen_t", "page_t", "seen_e", "page_e"}
+    assert all(got[s].anchor is None and got[s].face is not None and not got[s].probe for s in ("seen_e", "page_e"))
+    assert not {"unseen_e", "removed_e", "offroster_e", "late_e"} & set(got)  # no item at all
+    assert nobody == {"page_t", "removed_t", "offroster_t"}  # an answer drops the machine row, the app's mark does not
+
+
+def test_load_trusted_says_not_them_only_of_the_pictures_whose_none_is_a_removal(tmp_path):
+    night = tmp_path / "3_2026-10-20"
+    night.mkdir()
+    (night / "frozen.json").write_text(json.dumps({
+        "facility_id": "3", "day": DAY, "people": [{"key": "k1", "person_id": "pB"}],
+        "items": [{"sighting_id": "said_other"}, {"sighting_id": "renamed"}]}))
+    (night / "marks.json").write_text(json.dumps({"submitted": True, "updated_at": 5,
+                                                  "answers": {"0": "other", "1": "k1"}}))
+    row = {"facility_id": "3", "day": DAY, "at": 6}
+    removed_path(tmp_path).write_text(json.dumps({"removed": {"gone": {"pA": row}, "renamed": {"pA": row}}}))
+    t = load_trusted(tmp_path)
+    assert t == {"said_other": None, "gone": None, "renamed": "pB"} and t.not_them == {"gone"}
+
+
+def test_a_kept_name_older_than_the_window_is_an_example_and_a_kept_not_on_the_list_an_unlisted_item(w):
+    unexported(w, "k_named", OLD_DAY, 0)
+    unexported(w, "k_none", OLD_DAY, 0)
+    kept = kept_of(k_named=(OLD_DAY, "pA", BEFORE), k_none=(OLD_DAY, None, 0))
+    got = items_of(w, kept=kept)
+    assert (got["k_named"].anchor, got["k_named"].unlisted, got["k_named"].probe) == ("pA", False, False)
+    assert (got["k_none"].anchor, got["k_none"].unlisted, got["k_none"].probe) == (None, True, False)
+    out = w.night(w.build(), kept=kept)  # the run's entry point passes them on
+    assert out["summary"]["face_groups"]["pA"]["anchors"] == 9 and out["summary"]["unlisted"] == 1
+
+
+def test_the_check_page_and_the_export_overrule_a_kept_name(w):
+    for sid in ("page_b", "page_none", "page_off", "page_removed", "page_late"):
+        unexported(w, sid, EARLY, 0)
+    w.add("app_b", EARLY, 1, human_state="known", human_pid="pB", reviewed=True, corrected_ts=BEFORE)
+    w.add("taken_off", EARLY, 0)  # in the export with no answer
+    kept = kept_of(**{sid: (EARLY, "pA", BEFORE) for sid in
+                      ("page_b", "page_none", "page_off", "page_removed", "page_late", "app_b", "taken_off")})
+    said = {"page_b": ("pB", BEFORE), "page_none": (None, BEFORE), "page_off": ("pZ", BEFORE),
+            "page_removed": (None, BEFORE), "page_late": ("pB", AFTER)}
+    trusted = Trusted({s: p for s, (p, _) in said.items()}, info={s: (FAC, EARLY, at) for s, (_, at) in said.items()},
+                      not_them={"page_removed"})
+    got = items_of(w, trusted=trusted, kept=kept)
+    assert got["page_b"].anchor == "pB" and got["app_b"].anchor == "pB"
+    assert (got["page_none"].anchor, got["page_none"].unlisted) == (None, True)
+    assert not {"page_off", "page_removed", "taken_off"} & set(got)
+    assert got["page_late"].anchor == "pA"  # that answer did not exist when the run started
+
+
+def test_kept_answers_of_another_facility_tonight_later_after_the_cutoff_or_off_the_roster_are_ignored(w):
+    for sid, day in (("fac", EARLY), ("tonight", DAY), ("later", "2026-10-22"), ("late", EARLY), ("off", EARLY)):
+        unexported(w, sid, day, 0)
+    got = items_of(w, kept=kept_of(fac=(EARLY, "pA", BEFORE, "2"), tonight=(DAY, "pA", BEFORE),
+                                   later=("2026-10-22", "pA", BEFORE), late=(EARLY, "pA", AFTER),
+                                   off=(EARLY, "pZ", BEFORE)))
+    assert sorted(got) == sorted(f"c{p}{i}" for p in ("pA", "pB") for i in range(8))
+
+
+def test_a_check_page_answer_older_than_the_window_counts(w):
+    unexported(w, "ghost", OLD_DAY, 0)
+    got = items_of(w, trusted=Trusted({"ghost": "pA"}, info={"ghost": (FAC, OLD_DAY, BEFORE)}))
+    assert got["ghost"].anchor == "pA"
+
+
+def test_the_row_carries_the_lead_and_the_summary_the_lead_bar_and_the_count_of_marked_faces(w):
+    w.add("q", DAY, 0)
+    first = w.night(w.build())
+    assert "lead" not in first["labels"][0].evidence and first["summary"]["unlisted"] == 0
+    assert first["summary"]["face_groups"]["pA"]["lead_bar"] is None
+    for i in range(3):
+        w.add(f"m{i}", EARLY, None, human_state="stranger", reviewed=True)  # faces unlike both people
+    out = w.night(w.build())
+    (row,) = out["labels"]
+    assert row.sighting_id == "q" and isinstance(row.evidence["lead"], float) and row.evidence["lead"] > 0
+    assert row.evidence["lead"] == out["result"].names["q"].lead
+    assert out["summary"]["unlisted"] == 3 and out["summary"]["face_groups"]["pA"]["lead_bar"] == 0.0
+    assert out["summary"]["face_groups"]["pB"]["lead_bar"] is None  # no face name of pB tonight
+    json.dumps(out["summary"], allow_nan=False)
+
+
+def test_an_answer_without_a_time_is_no_answer_so_the_apps_not_on_the_list_mark_still_counts(w):
+    w.add("m", EARLY, 0, human_state="stranger", reviewed=True)
+    got = items_of(w, trusted=Trusted({"m": "pA"}))  # no info: nobody knows when this was said
+    assert (got["m"].anchor, got["m"].unlisted) == (None, True)
+
+
+def test_check_page_answers_about_pictures_of_a_later_night_give_no_item(w):
+    later = "2026-10-22"
+    unexported(w, "later_named", later, 0)
+    unexported(w, "later_none", later, 0)
+    trusted = Trusted({"later_named": "pA", "later_none": None},
+                      info={s: (FAC, later, BEFORE) for s in ("later_named", "later_none")})
+    assert not {"later_named", "later_none"} & set(items_of(w, trusted=trusted))
+
+
+@pytest.mark.parametrize("damage", [lambda data: b"", lambda data: b"not a face table",
+                                    lambda data: data[:len(data) // 2]], ids=["empty", "junk", "first_half"])
+def test_one_old_nights_damaged_face_table_leaves_the_items_of_the_other_nights(w, damage):
+    unexported(w, "bad", OLD_DAY, 0)  # the oldest night, so it is read before the other old one
+    w.add("q", DAY, 0)
+    ws = w.build()
+    (f,) = w.emb.rglob(f"{OLD_DAY}.npz")
+    f.write_bytes(damage(f.read_bytes()))
+    items, _ = build_items(ws, FAC, DAY, label_cutoff_ms=NOW, ref_policy=RefPolicy(),
+                           trusted=Trusted({"bad": "pA"}, info={"bad": (FAC, OLD_DAY, BEFORE)}))
+    got = by_sid(items)
+    assert sorted(got) == sorted(["q"] + [f"c{p}{i}" for p in ("pA", "pB") for i in range(8)])
+    assert all(i.face is not None for i in got.values())
+
+
+def test_faces_hold_one_night_so_only_a_repeat_of_the_last_night_is_not_read_again(w, monkeypatch):
+    ws, read = w.build(), []
+
+    def counted(root, model_id, facility, day, quality):
+        read.append(day)
+        return load_face(root, model_id, facility, day, quality)
+    monkeypatch.setattr("vbb_reid_server.regroup_night.load_face", counted)
+    faces = _Faces(ws, FAC, RefPolicy(), VetPolicy())
+    for day in (EARLY, DAY, EARLY):
+        faces.night(day)
+    assert read == [EARLY, DAY, EARLY]
+    assert len(faces.night(EARLY)) == 16 and read == [EARLY, DAY, EARLY]

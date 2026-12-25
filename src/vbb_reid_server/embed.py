@@ -13,8 +13,8 @@ Cache layout (``--emb`` root):
   <root>/body/<body_slug>/<facility>/<day>.npz   sighting_id, crop_idx, source, vec
   <root>/<kind>/<slug>/model.json                the full model id
 
-Rebuildable from crops at any time; ``prune`` deletes day files older than N days
-(decision 14: 14 days).
+Rebuildable from crops while the crops exist; ``prune`` deletes body day files older than N days
+(decision 14: 14 days) and keeps the face ones (see there).
 """
 
 from __future__ import annotations
@@ -322,10 +322,14 @@ def _concat_body(a: BodyTable, b: BodyTable) -> BodyTable:
 
 
 def prune(emb_root: str | Path, older_than_days: float) -> int:
+    """Delete body files and leftover temporary files older than N days; returns how many. Face tables are never
+    deleted: they are the sorter's memory. Human answers do not expire, and a picture they name can be compared with
+    only while its night's face table is there."""
     root = Path(emb_root)
     cutoff = time.time() - older_than_days * 86400
     n = 0
-    for f in list(root.rglob("*.npz")) + list(root.rglob("*.done")) + list(root.rglob("*.tmp.npz")):
+    body = root / "body"
+    for f in {*body.rglob("*.npz"), *body.rglob("*.done"), *root.rglob("*.tmp.npz")}:  # a set: a body leftover is both
         if f.stat().st_mtime < cutoff:
             f.unlink()
             n += 1

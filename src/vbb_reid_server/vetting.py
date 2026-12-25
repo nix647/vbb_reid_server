@@ -72,11 +72,13 @@ class Trusted(dict):
     """sid -> person_id (None = someone not on the list); ``info[sid]`` = (facility, day, answered at, ms): where the
     picture's face is cached and when the answer existed (a run learns only from answers given before it started)."""
 
-    def __init__(self, *a, info: dict | None = None, cant_tell: set | None = None, **k):
+    def __init__(self, *a, info: dict | None = None, cant_tell: set | None = None, not_them: set | None = None, **k):
         super().__init__(*a, **k)
         self.info: dict[str, tuple[str, str, int]] = dict(info or {})
         # pictures someone looked at and could not name: no label to learn, but a human check all the same
         self.cant_tell: set[str] = set(cant_tell or ())
+        # pictures whose None comes from a removed reference picture: not that person, maybe another one on the list
+        self.not_them: set[str] = set(not_them or ())
 
 
 def load_trusted(verify_root: str | Path | None) -> Trusted:
@@ -139,7 +141,8 @@ def load_trusted(verify_root: str | Path | None) -> Trusted:
         if keep.setdefault(sid, None) is None or sid not in info:  # without a date the run would skip it
             last = max(rows.values(), key=lambda r: r["at"])
             info[sid] = (last["facility_id"], last["day"], last["at"] * 1000)
-    return Trusted(keep, info={sid: info[sid] for sid in keep if sid in info}, cant_tell=cant_tell - set(keep))
+    return Trusted(keep, info={sid: info[sid] for sid in keep if sid in info}, cant_tell=cant_tell - set(keep),
+                   not_them={sid for sid in removed if keep[sid] is None})
 
 
 def answered_labels(ex, trusted: dict) -> list[Sighting]:

@@ -81,7 +81,8 @@ vbb-reid-server shadow --export $W/export --aliases $W/aliases.csv --emb $W/emb 
 vbb-reid-server adjudicate-score --export $W/export --aliases $W/aliases.csv \
   --answers ~/Downloads/adjudication_sample_f3.csv --labels $W/out/shadow/labels_3_*.csv
 
-# 7. retention (decision 14): crops cached from the CDN and embeddings, 14 days
+# 7. retention (decision 14): crops cached from the CDN and body embeddings, 14 days. Face embeddings stay: they are the
+#    nightly sorter's memory of who is who (decision 50)
 vbb-reid-server prune --emb $W/emb --cdn-cache $W/cdn --days 14
 ```
 

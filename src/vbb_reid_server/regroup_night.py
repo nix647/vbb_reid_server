@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .decide import MachineLabel
-from .embed import StaleCache
+from .embed import FaceTable, load_face
 from .pipeline import RefPolicy, Workspace
 from .regroup import Item, Params, regroup
 from .regroup_inputs import EarlierPolicy, earlier_items, usable_faces
@@ -38,27 +38,52 @@ def _human_check(sid, s, ex, roster, trusted, info, cutoff_ms):
     return None, None
 
 
+def _answered(sid, trusted, cutoff_ms) -> bool:
+    """``trusted`` holds an answer about the picture saved before the cutoff (as ``_human_check`` reads it)."""
+    if trusted is None or sid not in trusted:
+        return False
+    at = (getattr(trusted, "info", {}).get(sid) or (None, None, None))[2]
+    return at is not None and at < cutoff_ms
+
+
+def _says_unlisted(sid, s, trusted, cutoff_ms) -> bool:
+    """A human who looked at the picture said, before the cutoff, that it shows nobody on the list. An answer in
+    ``trusted`` settles it: one that names anybody is never that (the id may be a listed person registered twice), nor
+    is a removed reference picture (``not_them``). Without an answer, the app's own reviewed mark."""
+    if _answered(sid, trusted, cutoff_ms):
+        return trusted[sid] is None and sid not in getattr(trusted, "not_them", ())
+    return s is not None and s.human_state == "stranger" and s.human_reviewed
+
+
 class _Faces:
-    """sid -> (vector, norm) of each night's usable faces, one face table read per night."""
+    """sid -> (vector, norm) of one night's usable faces. Only the night read last is held (and not through the
+    workspace, which keeps every table): answers never expire, so a run may go through any number of nights."""
 
     def __init__(self, ws: Workspace, facility: str, ref_policy: RefPolicy, vet: VetPolicy):
-        self.ws, self.facility, self.ref_policy, self.vet, self.cache = ws, facility, ref_policy, vet, {}
+        self.ws, self.facility, self.ref_policy, self.vet = ws, facility, ref_policy, vet
+        self.day, self.faces = None, {}
 
     def night(self, day: str) -> dict:
-        if day not in self.cache:
+        if day != self.day:
+            ws = self.ws
             try:
-                self.cache[day] = usable_faces(self.ws.face_table(self.facility, day), self.ref_policy, self.vet)
-            except (FileNotFoundError, OSError, KeyError, ValueError, StaleCache):
-                self.cache[day] = {}
-        return self.cache[day]
+                table = load_face(ws.emb_root, ws.face_id, self.facility, day, ws.quality) if ws.face_id \
+                    else FaceTable.empty()
+                self.faces = usable_faces(table, self.ref_policy, self.vet)
+            except Exception:  # one damaged file of an old night must not stop every night after it
+                self.faces = {}
+            self.day = day
+        return self.faces
 
 
 def build_items(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: int, ref_policy: RefPolicy,
-                vet: VetPolicy | None = None, trusted=None):
+                vet: VetPolicy | None = None, trusted=None, kept=None):
     """The sorter's items for the night: every probe (anchor, face, body) and the earlier confirmed pictures of the
-    facility inside the reference window. No item gets a weak name: the board's name and a staff name without the
-    reviewed mark were checked by nobody, so only human-checked pictures are examples. -> (items, nobody) where
-    ``nobody`` holds the probes a human answered "not on the list" (they get no machine row)."""
+    facility, however old, plus the earlier ones a human said show nobody on the list (``unlisted``). ``kept``: the
+    answers this machine kept (``kept_answers.as_trusted``), for what the backend no longer returns; the export and the
+    check page overrule it. No item gets a weak name: the board's name and a staff name without the reviewed mark were
+    checked by nobody, so only human-checked pictures are examples. -> (items, nobody) where ``nobody`` holds the probes
+    a human answered "not on the list" (they get no machine row)."""
     ex, vet = ws.export, vet or VetPolicy()
     roster = ex.roster(facility)
     info = getattr(trusted, "info", {})
@@ -74,28 +99,39 @@ def build_items(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: int,
             nobody.add(s.sighting_id)
         face = tonight.get(s.sighting_id)
         items.append(Item(s.sighting_id, True, None, anchor, None if face is None else face[0],
-                          body.get(s.sighting_id), None if face is None else face[1]))
-    # earlier confirmed pictures: the export's references and the answers found through Trusted.info
-    start = (date.fromisoformat(day) - timedelta(days=ref_policy.window_days)).isoformat()
+                          body.get(s.sighting_id), None if face is None else face[1],
+                          unlisted=_says_unlisted(s.sighting_id, s, trusted, label_cutoff_ms)))
+    # earlier checked pictures: the export's, the check page's answers (Trusted.info), then the kept ones
     seen = {s.sighting_id for s in probes}
-    earlier: dict[str, tuple[str, str]] = {}  # sid -> (day, anchor)
-    for s in ex.sightings:
-        if s.sighting_id in seen or s.facility_id != facility or not start <= s.day < day:
-            continue
-        kind, anchor = _human_check(s.sighting_id, s, ex, roster, trusted, info, label_cutoff_ms)
+    earlier: dict[str, tuple[str, str | None]] = {}  # sid -> (day, anchor; None = said to be not on the list)
+
+    def checked(sid, d, s, answers):
+        kind, anchor = _human_check(sid, s, ex, roster, answers, getattr(answers, "info", {}), label_cutoff_ms)
         if kind == "person":
-            earlier[s.sighting_id] = (s.day, anchor)
+            earlier[sid] = (d, anchor)
+        elif _says_unlisted(sid, s, answers, label_cutoff_ms):
+            earlier[sid] = (d, None)
+
+    for s in ex.sightings:
+        if s.sighting_id in seen or s.facility_id != facility or not s.day < day:
+            continue
+        checked(s.sighting_id, s.day, s, trusted)
     for sid in sorted(trusted or ()):
         inf = info.get(sid)
-        if sid in seen or sid in earlier or inf is None or inf[0] != facility or not start <= inf[1] < day:
+        if sid in seen or sid in earlier or inf is None or inf[0] != facility or not inf[1] < day:
             continue
-        kind, anchor = _human_check(sid, None, ex, roster, trusted, info, label_cutoff_ms)
-        if kind == "person":
-            earlier[sid] = (inf[1], anchor)
-    for sid, (d, anchor) in sorted(earlier.items()):
+        checked(sid, inf[1], None, trusted)
+    exported = {s.sighting_id for s in ex.sightings}
+    for sid in sorted(kept or ()):
+        inf = kept.info.get(sid)
+        if sid in exported or _answered(sid, trusted, label_cutoff_ms) \
+                or inf is None or inf[0] != facility or not inf[1] < day:
+            continue
+        checked(sid, inf[1], None, kept)
+    for sid, (d, anchor) in sorted(earlier.items(), key=lambda kv: (kv[1][0], kv[0])):  # night by night: one read each
         face = faces.night(d).get(sid)
         if face is not None:
-            items.append(Item(sid, False, None, anchor, face[0], None, face[1]))
+            items.append(Item(sid, False, None, anchor, face[0], None, face[1], unlisted=anchor is None))
     return items, nobody
 
 
@@ -132,11 +168,13 @@ def _row(s, name, ex, roster) -> MachineLabel:
     board = ex.key(s.board_person_id) if s.board_state == "known" else None
     relation = "agree" if board == person else "relabel" if s.board_state == "known" else "promote"
     score = None if name.score is None else float(name.score)
+    evidence = {"reason": name.reason, "floor": None if name.floor is None else float(name.floor),
+                "others": list(name.others)}
+    if name.lead is not None:
+        evidence["lead"] = float(name.lead)
     return MachineLabel(
         s.sighting_id, "known", relation, person, roster[person], name.via, 0.0 if score is None else score, None,
-        score if name.via == "face" else None, score if name.via == "body" else None,
-        {"reason": name.reason, "floor": None if name.floor is None else float(name.floor),
-         "others": list(name.others)})
+        score if name.via == "face" else None, score if name.via == "body" else None, evidence)
 
 
 def _summary(result, report, n_rows: int) -> dict:
@@ -147,7 +185,7 @@ def _summary(result, report, n_rows: int) -> dict:
         "rows": n_rows,
         "face_groups": {k: {"members": g.n_members, "anchors": g.n_anchor, "floor": g.floor,
                             "floor_hard": g.floor_hard, "own_bar": g.own_bar, "own_bar_hard": g.own_bar_hard,
-                            "active": g.active, "anchor_seeded": g.anchor_seeded}
+                            "active": g.active, "anchor_seeded": g.anchor_seeded, "lead_bar": g.lead_bar}
                         for k, g in sorted(result.face_groups.items())},
         "body_groups": {k: {"members": g.n_members, "floor": g.floor, "active": g.active}
                         for k, g in sorted(result.body_groups.items())},
@@ -156,6 +194,7 @@ def _summary(result, report, n_rows: int) -> dict:
         "displaced": [list(x) for x in result.displaced],
         "refuted": list(result.refuted),
         "rounds": result.rounds,
+        "unlisted": result.n_unlisted,
         "earlier": {
             "nights": [{"day": n.day, "status": n.status, "face_names": n.face_names, "added": n.added}
                        for n in report.nights],
@@ -169,14 +208,14 @@ def _summary(result, report, n_rows: int) -> dict:
 def regroup_night(ws: Workspace, facility: str, day: str, *, label_cutoff_ms: int, ref_policy: RefPolicy,
                   vet: VetPolicy | None = None, trusted=None, runs_dir: str | Path,
                   overlays: Mapping[str, list[dict] | None], earlier: EarlierPolicy = EarlierPolicy(),
-                  params: Params = Params()) -> dict:
+                  params: Params = Params(), kept=None) -> dict:
     """Sort one facility-night. ``overlays``: earlier night -> that night's pulled sighting rows (``None`` = the pull
     failed). -> {"labels", "sightings" (the probes), "result", "earlier" (the report), "summary"}."""
     ex = ws.export
     roster = ex.roster(facility)
     vet = vet or VetPolicy()
     items, nobody = build_items(ws, facility, day, label_cutoff_ms=label_cutoff_ms, ref_policy=ref_policy, vet=vet,
-                                trusted=trusted)
+                                trusted=trusted, kept=kept)
     confirmed, touched, capture_ts, skip_days = _earlier_inputs(ws, facility, day, trusted, overlays, earlier)
     extra, report = earlier_items(facility=facility, day=day, runs_dir=runs_dir, face_table=ws.face_table, key=ex.key,
                                   roster=set(roster), tonight=items, confirmed=confirmed, touched=touched,

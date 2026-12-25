@@ -30,6 +30,9 @@ Rules this module owns:
   ``verify_root`` leaves ``newpeople_<facility>_<day>_<run>.json`` beside the labels file (rows with their links and
   the calls) for the report and the check page. Without a registry a failure there only counts ``unknown_error``: those
   calls are for measuring and never make the night's names suspect.
+- Human answers outlive the 60 days the backend is asked for (``kept_answers``, a file under ``verify_root``), brought
+  up to date every run from the export and the earlier nights' "not on the list" marks; a dry run writes nothing.
+  Trouble there is listed in ``guard_failures`` and the names are made with what the backend's window holds.
 - Embedding: only what the cache lacks, face only for references (their body vectors are never read),
   never days after the probe day.
 - Crops downloaded for the run are deleted when it ends, and leftovers older than a day (from a run
@@ -50,7 +53,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import __version__, strangers
+from . import __version__, kept_answers, strangers
 from .api import PAGE, BackendClient, BackendError, export_from_backend
 from .decide import MachineLabel, Thresholds
 from .pipeline import RefPolicy, Refs, Workspace
@@ -181,6 +184,46 @@ def embed_missing(ex, facility: str, day: str, models, store, emb_root, log=prin
     return {"embedded_sightings": sent}
 
 
+def _kept_answers(client, ex, facility_id: int, day: str, *, verify_root, window_days: int, write: bool, log):
+    """The answers this machine keeps about the facility's pictures, brought up to date with tonight's export and the
+    "not on the list" marks of earlier nights. -> (them as a ``Trusted`` or None, {day: pulled rows} of the recent
+    nights, what went wrong or None). Nothing here may cost the night its names."""
+    fac = str(facility_id)
+    try:
+        wrong = None
+        try:
+            kept = kept_answers.load(verify_root, fac)
+        except ValueError as e:  # the files stay as they are, for repair
+            log(f"[run] {fac} {day}: kept answers not readable: {client.redact(str(e))}")
+            kept, write, wrong = kept_answers.Kept({}, frozenset()), False, "not readable"
+        recent = {(date.fromisoformat(day) - timedelta(days=k)).isoformat() for k in range(1, kept_answers.NIGHTS)}
+        rows, marks = {}, {}
+        for d in kept_answers.nights_to_read(kept, day, window_days):
+            try:
+                pulled = client.pull_sightings(facility_id, d)[0]
+            except (BackendError, OSError, ValueError) as e:
+                # a backend in trouble can hold each further try for minutes; a later run reads the rest
+                log(f"[run] {fac} {day}: could not pull {d} for the kept answers: {client.redact(str(e))}")
+                break
+            marks[d] = kept_answers.marked_unlisted(pulled)
+            if d in recent:  # the stranger step reads these nights too
+                rows[d] = pulled
+        kept = kept_answers.updated(kept, ex, fac, day, window_days, marks)
+        if write:
+            try:
+                kept_answers.save(verify_root, fac, kept)
+            except OSError as e:
+                log(f"[run] {fac} {day}: kept answers not saved: {client.redact(str(e))}")
+                wrong = "not saved"
+        unlisted = sum(a.person is None for a in kept.answers.values())
+        log(f"[run] {fac} {day}: kept answers: {len(kept.answers)}, {len(kept.answers) - unlisted} name a person, "
+            f"{unlisted} say not on the list, {len(marks)} earlier night(s) read")
+        return kept_answers.as_trusted(kept, fac), rows, wrong
+    except Exception as e:
+        log(f"[run] {fac} {day}: kept answers failed: {client.redact(f'{e.__class__.__name__}: {e}')}")
+        return None, {}, f"failed: {e.__class__.__name__}"
+
+
 def run_night(client: BackendClient, facility_id: int, day: str, *, th: Thresholds, quality: QualityPolicy,
               policy: RefPolicy, emb_root: str | Path, out_dir: str | Path, models=None,
               face_id: str | None = None, body_id: str | None = None, store=None,
@@ -219,17 +262,21 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
             counts.update(embed_missing(ex, fac, day, models, store, emb_root, log=log))
         ws = Workspace(ex, emb_root, face_id, body_id, quality)
         trusted = load_trusted(verify_root) if verify_root is not None else None
+        kept, recent, kept_failure = None, {}, None
+        if verify_root is not None:
+            kept, recent, kept_failure = _kept_answers(client, ex, facility_id, day, verify_root=verify_root,
+                                                       window_days=policy.window_days, write=not dry_run, log=log)
         overlays = {}  # the earlier nights' current overlays; a failed pull is None and that night is left out
         d0 = date.fromisoformat(day)
         for back in range(1, earlier.nights + 1):
             d = (d0 - timedelta(days=back)).isoformat()
             try:
-                overlays[d] = client.pull_sightings(facility_id, d)[0]
+                overlays[d] = recent[d] if d in recent else client.pull_sightings(facility_id, d)[0]
             except (BackendError, OSError, ValueError) as e:
                 log(f"[run] {fac} {day}: could not pull {d} for the earlier nights: {client.redact(str(e))}")
                 overlays[d] = None
         sorted_ = regroup_night(ws, fac, day, label_cutoff_ms=started, ref_policy=policy, vet=vet, trusted=trusted,
-                                runs_dir=out_dir, overlays=overlays, earlier=earlier, params=params)
+                                runs_dir=out_dir, overlays=overlays, earlier=earlier, params=params, kept=kept)
         decided = {"labels": sorted_["labels"], "sightings": sorted_["sightings"], "refs": Refs({}), "seeds": {},
                    "vetting": None}
         summary_regroup = _clean(sorted_["summary"])
@@ -253,7 +300,7 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
             try:
                 sres = strangers.night(client, facility_id, day, verify_root=verify_root, runs_dir=out_dir,
                                        emb_root=emb_root, nights=stranger_nights, test_runs=earlier.test_runs,
-                                       pulled=dict(overlays), write=not dry_run, log=log) or {}
+                                       pulled={**recent, **overlays}, write=not dry_run, log=log) or {}
                 status = sres.get("status")
                 got = sres.get("rows") or []
                 stranger_rows = [_clean(r) for r in got if r["sighting_id"] not in named]
@@ -314,6 +361,8 @@ def run_night(client: BackendClient, facility_id: int, day: str, *, th: Threshol
         failures = guard_failures(counts, rejected, n_probe, guards, crop_stats=crop_stats)
         if stranger_failure:
             failures.append(f"stranger labels failed: {stranger_failure}")
+        if kept_failure:
+            failures.append(f"kept answers: {kept_failure}")
         counts["guard_failures"] = len(failures)
         summary.update(counts=counts, guard_failures=failures, local=local, regroup=summary_regroup)
         if status is not None and status != "no_registry":

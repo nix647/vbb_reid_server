@@ -18,6 +18,8 @@ from typing import Iterable
 
 import numpy as np
 
+BLOCK = 512  # rows compared at a time in _near, so its memory does not grow with their number
+
 
 @dataclass(frozen=True)
 class Item:
@@ -28,6 +30,7 @@ class Item:
     face: np.ndarray | None  # unit vector of one clear face, else None
     body: np.ndarray | None  # unit vector; the caller passes it for probe-day items only
     face_quality: float | None = None  # how clear the face is (higher = clearer); None = unknown
+    unlisted: bool = False  # a human looked at this very picture and said it shows nobody on the list
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,10 @@ class Params:
     # a name also needs a score above this quantile of the group's own members' scores (the picture must look like that
     # person the way their own pictures do, not only more than the other listed people do; owner 2026-12-21)
     own_share: float = 0.05
+    # the last check (F7): the share of a person's own pictures that may lead by less than the person's bar, and how
+    # many nearest pictures each side of a lead is the mean of
+    unlisted_share: float = 0.10
+    unlisted_topk: int = 3
 
     def __post_init__(self):
         if not 0 < self.fmr < 1:
@@ -55,9 +62,11 @@ class Params:
             raise ValueError(f"hard_share must be inside [0, 1), got {self.hard_share}")
         if not 0 < self.own_share < 0.5:  # no value turns it off (owner 2026-12-21)
             raise ValueError(f"own_share must be inside (0, 0.5), got {self.own_share}")
+        if not 0 < self.unlisted_share < 0.5:  # no value turns the check off
+            raise ValueError(f"unlisted_share must be inside (0, 0.5), got {self.unlisted_share}")
         if self.min_core < 2:  # a group of one cannot be scored without itself
             raise ValueError(f"min_core must be at least 2, got {self.min_core}")
-        for name in ("min_anchors", "min_impostors", "rounds", "body_topk"):
+        for name in ("min_anchors", "min_impostors", "rounds", "body_topk", "unlisted_topk"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be at least 1, got {getattr(self, name)}")
 
@@ -67,14 +76,18 @@ class Name:
     sid: str
     person: str | None  # None = the machine makes no claim
     via: str | None  # "anchor" | "face" | "body" | None
-    # named: that person's score; ambiguous / not_nearest: the best CLEARED group's; otherwise the picture's best
+    # named (not_listed too): that person's score; ambiguous / not_nearest: the best CLEARED group's; otherwise the
+    # picture's best
     score: float | None
     floor: float | None  # the bar that score was compared with (faces: the naming bar, the higher of floor and own bar)
-    reason: str  # anchor named disputed ambiguous not_nearest below_floor no_floor no_groups no_vector
+    reason: str  # anchor named disputed ambiguous not_nearest below_floor no_floor no_groups no_vector not_listed
     # ambiguous: every person whose floor it cleared, best first; disputed: the names; not_nearest: the cleared
     # group's names, then the nearest group's; a face that cleared no bar (below_floor / no_floor): the nearest
-    # group's names (where it points; clothes answers have none)
+    # group's names (where it points; clothes answers have none); not_listed: the person whose name was taken back
     others: tuple[str, ...]
+    # for a face name, and for one the last check took back: how much nearer the picture is to the person's own checked
+    # pictures than to pictures of people not on the list (F7); None = not compared
+    lead: float | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,7 @@ class GroupReport:
     # members with a score): no names. Faces only: easy / hard
     own_bar: float | None = None
     own_bar_hard: float | None = None
+    lead_bar: float | None = None  # the lead a face name needs (F7, faces only); None = not compared
 
 
 @dataclass(frozen=True)
@@ -105,6 +119,7 @@ class Result:
     refuted: tuple[str, ...]  # names whose own group was dropped: their person is confirmed elsewhere
     dissolved: tuple[tuple[str, tuple[str, ...]], ...]  # (a pile's weak names joined by "|", the people who chose it)
     rounds: int  # cleaning rounds run
+    n_unlisted: int = 0  # usable faces marked "not on the list" that the last check compared with
 
 
 def _unit(x) -> np.ndarray | None:
@@ -472,8 +487,56 @@ def _body_step(rows: list[Item], names: dict[str, Name], sets: dict[str, tuple[s
     return out, reports
 
 
+def _near(rows: list[Item], refs: list[Item], k: int) -> np.ndarray:
+    """Per row the mean of its ``k`` highest similarities to the faces of ``refs``, the row itself left out (fewer when
+    fewer exist, as ``_topk_mean``). BLOCK rows at a time: memory is O(BLOCK x refs) however many rows there are."""
+    R = np.stack([r.face for r in refs])
+    column = {r.sid: j for j, r in enumerate(refs)}
+    out = np.empty(len(rows))
+    for start in range(0, len(rows), BLOCK):
+        block = rows[start:start + BLOCK]
+        sub = np.stack([r.face for r in block]) @ R.T
+        for i, r in enumerate(block):
+            if r.sid in column:
+                sub[i, column[r.sid]] = -np.inf
+        if len(refs) > k:
+            sub = np.partition(sub, -k, axis=1)[:, -k:]
+        out[start:start + len(block)] = _topk_mean(sub, k)
+    return out
+
+
+def _check_unlisted(faces: list[Item], unlisted: list[Item], names: dict[str, Name], reports: dict[str, GroupReport],
+                    p: Params) -> dict[str, GroupReport]:
+    """F7. A face name is taken back when the picture's lead is under the person's bar: it is not clearly nearer to that
+    person's own checked pictures than to pictures a human said show nobody on the list. The bar is where the lowest of
+    the person's own pictures lead, and never above 0, so a person who was once marked so themselves is not refused for
+    it. Runs last, when the clothes have had their say. Changes ``names``; returns the face group reports."""
+    if len(unlisted) < p.unlisted_topk:
+        return reports
+    reports = dict(reports)
+    for person in sorted({n.person for n in names.values() if n.via == "face"}):
+        own = [r for r in faces if r.anchor == person]
+        if len(own) < 2:  # nothing says how near the person's own pictures are to each other
+            continue
+        mine = [r for r in faces if names[r.sid].via == "face" and names[r.sid].person == person]
+        own_leads, leads = (_near(rows, own, p.unlisted_topk) - _near(rows, unlisted, p.unlisted_topk)
+                            for rows in (own, mine))
+        bar = min(0.0, float(np.quantile(own_leads, p.unlisted_share)))
+        reports[person] = replace(reports[person], lead_bar=bar)
+        for r, lead in zip(mine, leads):
+            said = replace(names[r.sid], lead=float(lead))
+            if lead < bar:
+                said = replace(said, person=None, via=None, reason="not_listed", others=(person,))
+            names[r.sid] = said
+    return reports
+
+
 def regroup(items: Iterable[Item], params: Params = Params()) -> Result:
     rows = _prepare(items)
+    # a human's name on the picture wins over the flag
+    unlisted = [r for r in rows if r.unlisted and r.anchor is None and r.face is not None]
+    # a flagged picture that asks for no answer shapes no group, no bar and no quality cut
+    rows = [r for r in rows if r.probe or not (r.unlisted and r.anchor is None)]
     names = {r.sid: Name(r.sid, r.anchor, "anchor", None, None, "anchor", ()) for r in rows if r.anchor is not None}
     faces = [r for r in rows if r.face is not None]
     face_names, face_groups, disputes, displaced, refuted, dissolved, rounds, sets = (
@@ -481,5 +544,6 @@ def regroup(items: Iterable[Item], params: Params = Params()) -> Result:
     names.update(face_names)
     body_names, body_groups = _body_step(rows, names, sets, params)
     names.update(body_names)
+    face_groups = _check_unlisted(faces, unlisted, names, face_groups, params)  # last: the clothes are done
     probes = {r.sid: names.get(r.sid) or Name(r.sid, None, None, None, None, "no_vector", ()) for r in rows if r.probe}
-    return Result(probes, face_groups, body_groups, disputes, displaced, refuted, dissolved, rounds)
+    return Result(probes, face_groups, body_groups, disputes, displaced, refuted, dissolved, rounds, len(unlisted))

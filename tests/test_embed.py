@@ -1,6 +1,8 @@
 """embed_day end to end with stub models: crop discovery (LAN over CDN), the face and body
 caches, idempotent re-runs, and a body-enabled evaluation reading the result."""
 
+import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -12,7 +14,7 @@ from vbb_reid_server.align import ARCFACE_DST
 from vbb_reid_server.crops import CropStore
 from vbb_reid_server.data import load_export
 from vbb_reid_server.decide import Thresholds
-from vbb_reid_server.embed import embed_day, load_body, load_face
+from vbb_reid_server.embed import embed_day, load_body, load_face, prune
 from vbb_reid_server.evaluate import evaluate_facility
 from vbb_reid_server.models.base import FaceDetection, l2n
 from vbb_reid_server.models.registry import ModelSet
@@ -123,3 +125,22 @@ def test_embed_rebuilds_a_0_1_0_cache_day(tmp_path):
     assert face.calls == 1  # the stale day was recomputed, not skipped by its .done file
     z = np.load(d / f"{day}.npz", allow_pickle=True)
     assert int(z["schema"]) == FACE_SCHEMA and "qf" not in z.files and "blur" in z.files
+
+
+def test_prune_keeps_old_face_tables_deletes_old_body_tables_and_leftovers_and_keeps_young_files(tmp_path):
+    month_ago = time.time() - 30 * 86400
+
+    def put(name, *, old):
+        f = tmp_path / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+        if old:
+            os.utime(f, (month_ago, month_ago))
+        return f
+
+    stay = [put("face/m/3/2026-01-01.npz", old=True), put("body/m/3/2026-12-01.npz", old=False),
+            put("face/m/3/2026-12-02.npz.tmp.npz", old=False)]
+    go = [put("body/m/3/2026-01-01.npz", old=True), put("body/m/3/2026-01-02.done", old=True),
+          put("face/m/3/2026-01-03.npz.tmp.npz", old=True), put("body/m/3/2026-01-04.npz.tmp.npz", old=True)]
+    assert prune(tmp_path, 14) == len(go)
+    assert all(f.exists() for f in stay) and not any(f.exists() for f in go)
