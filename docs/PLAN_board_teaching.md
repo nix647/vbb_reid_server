@@ -1,6 +1,6 @@
 # Plan: the nightly machine teaches the boards, so people can step back (#204)
 
-Status: 2026-12-25. Step 1 is built and tested, not installed. Step 2 runs. Nothing is sent to a board. Measured on DHW (DHWCR = care room, DHWSW = shower room) and office-linaro. Times are Taiwan.
+Status: 2026-12-25. Step 1 is installed (`dcf7565`), first nights 12-26. Step 2 runs. Nothing is sent to a board. Measured on DHW (DHWCR = care room, DHWSW = shower room) and office-linaro. Times are Taiwan.
 
 **Goal (owner, 2026-12-25).** In full production there will be few or sporadic human labels. Today's reviewer is there for training and to set a bar. Once the machine's labels are stable and accurate, they improve the boards' labels and people mostly stay out.
 
@@ -50,11 +50,11 @@ Yes, for the four weeks that could be tested, if it has enough checked pictures 
 - No labels after 12-01: right on 70% of the pictures people also judged at DHWCR (70% with labels) and 57% at DHWSW (56% with labels). No decline from week to week. These are mostly the boards' mistakes, so this is not the machine's overall accuracy, which nobody has measured yet (section 5).
 - Office, no labels after 11-25: 301 right, 1 wrong.
 - Checked clear faces needed per person (labels hidden from 12-08, average of the two rooms): with 6 it is right 56% of the time, with 15 about 65%, with 30 about 70%, with 50 about 72%. All six listed people now have 47 or more.
-- **Fixed in step 1, not installed yet:** the machine forgot checked pictures after 60 days, so two months after the last human label it would have named nobody. How much memory matters, with labels hidden after 12-01 (names people also judged, right / wrong): all pictures kept 217 / 30 at DHWCR and 56 / 13 at DHWSW; only the last 14 days 77 / 21 and 17 / 9.
+- **Fixed in step 1:** the machine forgot checked pictures after 60 days, so two months after the last human label it would have named nobody. How much memory matters, with labels hidden after 12-01 (names people also judged, right / wrong): all pictures kept 217 / 30 at DHWCR and 56 / 13 at DHWSW; only the last 14 days 77 / 21 and 17 / 9.
 
 ## 4. First build: use people's "not on the list" answers (#227)
 
-Reviewers have marked thousands of pictures as "not on the list". The installed sorter uses each answer only to skip that one picture and learns nothing from it.
+Reviewers have marked thousands of pictures as "not on the list". Until 12-25 the sorter used each answer only to skip that one picture and learned nothing from it.
 
 **New check (built, `DESIGN_nightly_regroup.md` F7):** compare the face with the three nearest checked pictures of the person, and with the three nearest faces people marked "not on the list" on earlier days. If the second group is clearly nearer, the name falls. "Clearly" is set per person, from how that person's own checked pictures score.
 
@@ -75,7 +75,7 @@ Measured with the finished code on every recorded night. Over the 28 nights from
 
 For teaching the check is set stricter (it would refuse a third of a person's own pictures instead of a tenth). Known mistakes among the pictures to be taught fall from 33 of 1,110 to 5 of 1,009 (labels hidden from 12-08), and from 50 of 1,599 to 16 of 1,413 (hidden from 12-01).
 
-**A few hundred such answers are enough.** On the 15 nights from 12-10, both rooms together, the installed sorter puts 73 wrong names on people not on the list. With every marked face (2,144 to 2,950) the check brings that to 21, with a tenth of them (about 250, spread over the weeks) to about 31, with 3% (about 85) to about 49. Right names do not change. So a new site does not need a reviewer who marks every visitor. The office has only 17 such faces, so little changes there.
+**A few hundred such answers are enough.** On the 15 nights from 12-10, both rooms together, the sorter before 12-25 put 73 wrong names on people not on the list. With every marked face (2,144 to 2,950) the check brings that to 21, with a tenth of them (about 250, spread over the weeks) to about 31, with 3% (about 85) to about 49. Right names do not change. So a new site does not need a reviewer who marks every visitor. The office has only 17 such faces, so little changes there.
 
 ## 5. The bar for "accurate and stable"
 
@@ -113,7 +113,7 @@ For teaching the check is set stricter (it would refuse a third of a person's ow
 
 | # | Step | Who | Passes when |
 |---|---|---|---|
-| 1 | **Built, passed, not installed.** Sorter: the new check, and checked pictures no longer expire (`vbb_reid_server` only) | this session | Replay on recorded nights: at least half of the wrong "not on the list" names gone at DHWCR and a third at DHWSW, at most 5% fewer names, no new wrong name at the office |
+| 1 | **Installed 12-25** (passed on the 17 nights from 12-08, short of the marks on all 28, see section 4). Sorter: the new check, and checked pictures no longer expire (`vbb_reid_server` only) | this session | Replay on recorded nights: at least half of the wrong "not on the list" names gone at DHWCR and a third at DHWSW, at most 5% fewer names, no new wrong name at the office |
 | 2 | **Running since 12-25, until 01-08.** Copy the two DHW boards' stored face and body numbers to the GPU box once a day for two weeks. Read only, no pictures, no names | this session | Counts match the board (first copy: 39,276 and 12,027 files, none missing). Must start early: boards delete these after 7 days |
 | 3 | First random sample, 100 per room, on the check page | reviewer | At most 4 wrong per room |
 | 4 | Replay teaching with the boards' real memory from step 2 | this session | With labels hidden, right names no more than 1 point below the reviewer's corrections and wrong names no more than 0.5 point above, **also for pictures without a clear face** |
