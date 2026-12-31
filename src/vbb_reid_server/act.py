@@ -7,8 +7,9 @@ per-kind tally of agreements is the first measured accuracy of the activity laye
 
 Once a unit is marked done, and only then, its second look opens (``/act/<unit>/second``, owner 2026-12-17: "show the
 model's verdict, so the reviewer can also mark if the model's verdict is correct or not ... the current score may not
-reflect the real accuracy"): the same clips with the system's name and its readings' words beside each, the clips where
-the blind answer differed first, and one mark per clip (对, 不对, 看不清) with an optional note. Those marks go to their own
+reflect the real accuracy"): the same clips with the words the model read for the person beside each, the clips where
+the blind answer differed first, and one mark (对, 不对, 看不清) for each of those words, with an optional note per clip.
+Only the model's words are judged, never the name the record made of them (owner 2026-12-31). Those marks go to their own
 file (``act_second.json``, ``act_second.log``): the blind answers are never touched, and the two counts are shown side by
 side, never mixed.
 
@@ -125,9 +126,8 @@ KEYS = {"holding": "1", "changing": "2", "feeding": "3", "burping": "r", "bath":
 CARE_ANSWERS = [k for k in OPTION_KEYS if k not in NOT_SCORED and k not in ("nearby", "not_with_baby", TEXT_ANSWER)]
 # The readings' words that carry a name, where they are not the words of the name's own group: the old joined name.
 _NAME_WORDS = {"mealtime": ("feeding", "burping")}
-# The second look (after a unit is done): one mark per clip on the system's name, and the key that sets it.
+# The second look (after a unit is done): one mark for each word the model read in a clip.
 SECOND_MARKS = [("right", "对"), ("wrong", "不对"), ("cant_tell", "看不清")]
-SECOND_KEYS = {"right": "1", "wrong": "2", "cant_tell": "3"}
 _SECOND = [k for k, _ in SECOND_MARKS]
 SECOND_FILE, SECOND_LOG = "act_second.json", "act_second.log"
 SECOND_LOCKED = b"the second look opens when the unit is marked done"
@@ -926,9 +926,11 @@ class ActStore:
         return {"answers": {}, "lists": {}, "texts": {}, "done": False, "reviewer": "", "updated_at": None}
 
     def second(self, night: str, frozen: dict, strict: bool = False) -> dict:
-        """The unit's second-look marks (``act_second.json``): per clip of the unit one of ``SECOND_MARKS`` and/or a note.
-        Anything else saved there reads as nothing. A file that cannot be read shows as no marks, so that the pages still
-        open; ``strict`` (a save) raises ValueError instead, so that such a file is never written over."""
+        """The unit's second-look marks (``act_second.json``): per clip of the unit, for each word the model read there
+        (``read_words``), one of ``SECOND_MARKS``; and/or a note per clip. Anything else saved there reads as nothing (so
+        does a mark saved while a clip took one mark for the record's name, before 2026-12-31). A file that cannot be read
+        shows as no marks, so that the pages still open; ``strict`` (a save) raises ValueError instead, so that such a file
+        is never written over."""
         out = {"marks": {}, "notes": {}, "reviewer": "", "updated_at": None}
         f = self.root / night / SECOND_FILE
         try:
@@ -939,19 +941,24 @@ class ActStore:
             if strict:
                 raise ValueError("the saved second-look marks cannot be read: nothing is written over them") from None
             return out
-        clips = {str(it["i"]) for it in frozen["items"]}
+        words = {str(it["i"]): [w for w, _ in read_words(it)] for it in frozen["items"]}
         marks = m.get("marks") if isinstance(m.get("marks"), dict) else {}
         notes = m.get("notes") if isinstance(m.get("notes"), dict) else {}
-        out["marks"] = {str(k): v for k, v in marks.items() if str(k) in clips and isinstance(v, str) and v in _SECOND}
-        out["notes"] = {str(k): v for k, v in notes.items() if str(k) in clips and isinstance(v, str) and v}
+        for k, v in marks.items():
+            if str(k) in words and isinstance(v, dict):
+                kept = {w: v[w] for w in words[str(k)] if isinstance(v.get(w), str) and v[w] in _SECOND}
+                if kept:
+                    out["marks"][str(k)] = kept
+        out["notes"] = {str(k): v for k, v in notes.items() if str(k) in words and isinstance(v, str) and v}
         out["reviewer"], out["updated_at"] = str(m.get("reviewer") or ""), m.get("updated_at")
         return out
 
     def save_second(self, night: str, frozen: dict, body) -> dict:
-        """One clip's second-look mark, as the page sends it: ``i``, ``answer`` (the clip's whole set: one of
-        ``SECOND_MARKS``, or an empty list for no mark) and, when the note changed, ``text`` (empty clears it; without the
-        key the saved note stays). Refused (``NotDone``) until the unit is marked done: before that the system's name must
-        not be seen. Writes ``act_second.json`` and a line in ``act_second.log`` only: never the blind answers."""
+        """One clip's second-look marks, as the page sends them: ``i``, ``answer`` (the clip's whole set, one
+        ``word:mark`` for each word judged: the word one the model read in this clip, the mark one of ``SECOND_MARKS``, at
+        most one mark a word; an empty list for no mark) and, when the note changed, ``text`` (empty clears it; without the
+        key the saved note stays). Refused (``NotDone``) until the unit is marked done: before that what the model read
+        must not be seen. Writes ``act_second.json`` and a line in ``act_second.log`` only: never the blind answers."""
         at = int(time.time())
         with _ACT_LOCK:
             if not self.marks(night)["done"]:
@@ -961,13 +968,17 @@ class ActStore:
             i, a = body.get("i"), body.get("answer")
             if type(i) is not int or not 0 <= i < len(frozen["items"]):
                 raise ValueError(f"bad clip number {i!r}")
-            if not isinstance(a, list) or len(a) > 1 or not all(isinstance(k, str) and k in _SECOND for k in a):
-                raise ValueError(f"bad mark {a!r}: one of 对, 不对, 看不清, or none")
+            words = [w for w, _ in read_words(frozen["items"][i])]
+            pairs = [k.rsplit(":", 1) for k in a if isinstance(k, str)] if isinstance(a, list) else None
+            if pairs is None or len(pairs) != len(a) or any(len(x) != 2 or x[0] not in words or x[1] not in _SECOND for x in pairs) \
+                    or len({x[0] for x in pairs}) != len(pairs):
+                raise ValueError(f"bad mark {a!r}: for each word read in this clip one of 对, 不对, 看不清, or none")
             note = _text(body["text"]) if "text" in body else None
             sec, k = self.second(night, frozen, strict=True), str(i)
-            old = {"mark": sec["marks"].get(k), "note": sec["notes"].get(k)}
-            if a:
-                sec["marks"][k] = a[0]
+            old = {"marks": sec["marks"].get(k), "note": sec["notes"].get(k)}
+            new = dict(pairs)
+            if new:
+                sec["marks"][k] = {w: new[w] for w in words if w in new}
             else:
                 sec["marks"].pop(k, None)
             if note:
@@ -978,7 +989,7 @@ class ActStore:
             sec["updated_at"] = at
             _atomic_json(self.root / night / SECOND_FILE, sec)
             with (self.root / night / SECOND_LOG).open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": at, "i": i, "mark": sec["marks"].get(k), "note": sec["notes"].get(k),
+                fh.write(json.dumps({"at": at, "i": i, "marks": sec["marks"].get(k), "note": sec["notes"].get(k),
                                      "replaced": old, "reviewer": sec["reviewer"]}, ensure_ascii=False) + "\n")
         return sec
 
@@ -1114,77 +1125,71 @@ def blind_state(fz: dict, it: dict, answers: dict) -> str:
     return "agrees" if agrees(exp, said) else "differs"
 
 
+def read_words(it: dict) -> list:
+    """The action words the model read for the person during a clip, and how many readings gave each: most often first,
+    then by the word. This, and nothing the record made of it, is what the second look puts up for judgement."""
+    counts = it["activity"].get("actions") if isinstance(it.get("activity"), dict) else None
+    return sorted(((w, n) for w, n in counts.items() if isinstance(w, str) and w and type(n) is int and n > 0),
+                  key=lambda x: (-x[1], x[0])) if isinstance(counts, dict) else []
+
+
 def _second_counts() -> dict:
     return {**{k: 0 for k in _SECOND}, "unmarked": 0}
 
 
-def second_tally(frozen: dict, marks: dict, second: dict) -> dict:
-    """A finished unit's second look: its clips by the mark on the system's name (``SECOND_MARKS``, or ``unmarked``), split
-    two ways. ``support``: by how far the readings back the name (``name_support``), over the clips whose name the check
-    scores, whatever the blind answer was. ``moved``: by what the blind pass made of the clip (``blind_state``), over every
-    clip. The reviewer saw the system's name when marking, so none of this is a blind score: it is shown beside the blind
-    figures and never enters them."""
-    answers, saved = marks.get("answers") or {}, second.get("marks") or {}
-    sup = {g: _second_counts() for g in ("holds", "unsure", "nearby", "unknown")}
-    moved = {b: _second_counts() for b in ("differs", "agrees", "unscored")}
-    marked = 0
+def second_tally(frozen: dict, second: dict) -> dict:
+    """A finished unit's second look: every word the model read in a clip (``read_words``) is one judgement, counted by
+    its mark (``SECOND_MARKS``, or ``unmarked``): ``total`` over the unit, ``words`` by the word. ``pairs`` is how many
+    there are, ``marked`` how many carry a mark. The reviewer saw the model's words when marking, so none of this is a
+    blind score: it is shown beside the blind figures and never enters them. It says how often the model's own word was
+    right, whatever name the record made of the readings (owner 2026-12-31: "judge if the model's verdict was right")."""
+    saved = second.get("marks") or {}
+    total, words, pairs = _second_counts(), {}, 0
     for it in frozen["items"]:
-        m = saved.get(str(it["i"]))
-        m = m if isinstance(m, str) and m in _SECOND else "unmarked"
-        marked += m != "unmarked"
-        moved[blind_state(frozen, it, answers)][m] += 1
-        if frozen_group(frozen, it) is not None:
-            sup[name_support(it, frozen)][m] += 1
-    return {"support": sup, "moved": moved, "marked": marked, "clips": len(frozen["items"])}
+        got = saved.get(str(it["i"]))
+        got = got if isinstance(got, dict) else {}
+        for w, _ in read_words(it):
+            m = got.get(w) if got.get(w) in _SECOND else "unmarked"
+            pairs += 1
+            total[m] += 1
+            words.setdefault(w, _second_counts())[m] += 1
+    return {"total": total, "words": words, "pairs": pairs, "marked": pairs - total["unmarked"]}
 
 
 def pooled_second(tallies: list[dict]) -> dict:
     """Finished units' second looks added up: plain sums."""
-    out = {"support": {g: _second_counts() for g in ("holds", "unsure", "nearby", "unknown")},
-           "moved": {b: _second_counts() for b in ("differs", "agrees", "unscored")}, "marked": 0, "clips": 0}
+    out = {"total": _second_counts(), "words": {}, "pairs": 0, "marked": 0}
     for st in tallies:
+        out["pairs"] += st["pairs"]
         out["marked"] += st["marked"]
-        out["clips"] += st["clips"]
-        for part in ("support", "moved"):
-            for g, c in st[part].items():
-                for k, n in c.items():
-                    out[part][g][k] += n
+        for k, n in st["total"].items():
+            out["total"][k] += n
+        for w, c in st["words"].items():
+            row = out["words"].setdefault(w, _second_counts())
+            for k, n in c.items():
+                row[k] += n
     return out
 
 
 def second_lines(st: dict) -> list[str]:
-    """The second look in words: the three groups of ``support_lines``, then what became of the blind answers."""
-    head = "Second look, with the system's answer shown"
+    """The second look in words: how many of the model's words were judged, and how many of those were right."""
+    head = "Second look, the model's words judged one by one"
     if not st["marked"]:
-        return [f"{head}: no clip marked yet."]
-
-    def judged(c):
-        j = c["right"] + c["wrong"]
-        rest = ", ".join(x for x in (f"{c['cant_tell']} 看不清" if c["cant_tell"] else "",
-                                     f"{c['unmarked']} not marked" if c["unmarked"] else "") if x)
-        return (f"judged right in {c['right']} of {j} clips" if j else "no clip judged") + (f"; {rest}" if rest else "") + "."
-
-    def row(c):
-        return (f"({sum(c.values())} clips): {c['right']} right, {c['wrong']} wrong, {c['cant_tell']} 看不清, "
-                f"{c['unmarked']} not marked.")
-
-    s, mv = st["support"], st["moved"]
-    out = [f"{head} (not a blind score): {st['marked']} of {st['clips']} clips marked.",
-           f"Name backed by its readings: {judged(s['holds'])}",
-           f"Name unsure (one reading carries it, the activity's other readings say something else): {judged(s['unsure'])}",
-           f"No hands-on name (nearby): {judged(s['nearby'])}",
-           f"Where the blind answer differed {row(mv['differs'])} Where it agreed {row(mv['agrees'])} Not scored in the "
-           f"blind pass {row(mv['unscored'])}"]
-    n = sum(s["unknown"][k] for k in _SECOND)
-    if n:
-        out.append(f"{n} marked clip carries no word counts for its name and is left out of the three lines above." if n == 1
-                   else f"{n} marked clips carry no word counts for their name and are left out of the three lines above.")
-    return out
+        return [f"{head}: no word marked yet."]
+    c = st["total"]
+    j = c["right"] + c["wrong"]
+    rest = ", ".join(x for x in (f"{c['cant_tell']} 看不清" if c["cant_tell"] else "",
+                                 f"{c['unmarked']} not marked" if c["unmarked"] else "") if x)
+    return [f"{head} (not a blind score): {st['marked']} of {st['pairs']} words marked.",
+            (f"The model's word was right in {c['right']} of {j} judged" if j else "No word judged right or wrong")
+            + (f"; {rest}" if rest else "") + "."]
 
 
 def second_reply(sec: dict) -> dict:
-    """The second-look marks as the page reads them, in the shape of the blind answers: one set per clip, and the notes."""
-    return {"answers": {k: [v] for k, v in sec["marks"].items()}, "texts": dict(sec["notes"]), "reviewer": sec["reviewer"]}
+    """The second-look marks as the page reads them, in the shape of the blind answers: per clip its set of
+    ``word:mark``, and the notes."""
+    return {"answers": {k: [f"{w}:{m}" for w, m in v.items()] for k, v in sec["marks"].items()},
+            "texts": dict(sec["notes"]), "reviewer": sec["reviewer"]}
 
 
 # ---------------------------------------------------------------------------------- the pages --
@@ -1226,65 +1231,45 @@ def _word(w) -> str:
     return f"{WORD_LABELS[w]}（{w}）" if w in WORD_LABELS else str(w)
 
 
-_SECOND_INTRO = ("Second look: this unit is done, so what was recorded for each clip is shown. Under the video: ① the action "
-                 "words the camera read, ② the name the record gave the clip from them and why, ③ your blind answer, then the "
-                 "question. Mark 对, 不对 or 看不清; a note is optional. The clips where the blind answer differed come first. "
-                 "These marks are saved apart from the blind answers and are not a blind score. Keys: 1 2 3 mark, ← → move, "
-                 "space replays.")
-_BLIND_WORDS = {"agrees": "（和这个名字一致）", "differs": "（和这个名字不一致）", "unscored": ""}
-_SUPPORT_WORDS = {"holds": "这个名字有读数支持。", "unsure": "这个名字不确定：只有 1 次读到，其余的读数说的是别的。"}
-_NAMED = "② 记录给这段起的名字："
+_SECOND_INTRO = ("Second look: this unit is done, so the words the model read for the boxed person during each clip are shown "
+                 "(about one reading every 20 seconds). Judge each word: 对 = the person did that at some point in the clip, "
+                 "不对 = the person did not, 看不清 = cannot tell. A note is optional. The clips where the blind answer differed "
+                 "come first. These marks are saved apart from the blind answers and are not a blind score. Keys: 1 2 3 mark "
+                 "the first word, 4 5 6 the second, 7 8 9 the third; ← → move, space replays.")
+_SECOND_HEAD = "模型读到这个人在（约每 20 秒读一次）："
+_SECOND_NONE = "这段没有存下模型读到的动作，没有可判断的。"
 
 
 def second_data(night: str, fz: dict, mk: dict, blue: dict | None = None) -> dict:
     """What the browser receives for a finished unit's second look: ``page_data`` (the same footage route and boxes, still
-    no link to the picture site and nothing about who the person is), the three marks in place of the answers, and for each
-    clip the lines that say, in the order it happened, ① the action words the camera's readings gave, ② the name the
-    record made of them and why (a hands-on name is taken from the readings, with how far they back it, ``name_support``;
-    "nearby" is the name of a stay in which the camera placed the person by a baby and read no action that touches the
-    baby: vbb_nursery ``PersonActivity``), ③ the blind answer; and then a question. The two layers are kept apart on
-    purpose: a reading's word is the model's, the name is the record's, and "the system says" over both read as a
-    contradiction (owner 2026-12-31, a nearby clip with "chores ×1"). The question asks what the blind pass
-    scored: whether one of the answers that agree with the name in this unit (``AGREES``, through ``frozen_group``)
-    happened, with the system's own word beside them; so dressing is asked about as 穿衣 / 擦干, and feeding in a unit
-    drawn while feeding and burping were one activity as 喂奶 或 拍嗝. The clips where the blind answer
-    differed come first, then those the blind pass did not score, then the agreeing ones. Served only once the unit is done
-    (``handle_get``): the caller checks."""
+    no link to the picture site and nothing about who the person is) and, for each clip, the words the model read there
+    (``read_words``) as rows to judge: each word with the three marks, one mark a word (``options``: ``word:mark``, the
+    mark's label, its key, its row; ``rows``: the words as shown). Nothing the record made of the readings is put up: the
+    name of the stay ("nearby", or the hands-on name) is the record's, and asked about beside the model's words it read as
+    a second, contradicting verdict (owner 2026-12-31: "What do I really need to judge?! your question or what the model
+    said?!"). The blind answer is shown for reference. The clips where the blind answer differed come first, then those
+    the blind pass did not score, then the agreeing ones. Served only once the unit is done (``handle_get``): the caller
+    checks."""
     d = page_data(night, fz, False, blue)
     answers, texts, labels = mk.get("answers") or {}, mk.get("texts") or {}, dict(KIND_OPTIONS)
     info, rank = {}, {}
     for it in fz["items"]:
-        i, kind, exp = it["i"], it.get("kind"), frozen_group(fz, it)
-        state = blind_state(fz, it, answers)
-        rank[i] = ("differs", "unscored", "agrees").index(state)
-        counts = it["activity"].get("actions") if isinstance(it.get("activity"), dict) else None
-        seen = sorted(((w, n) for w, n in counts.items() if isinstance(w, str) and type(n) is int and n > 0),
-                      key=lambda x: (-x[1], x[0])) if isinstance(counts, dict) else []
-        lines = ["① 摄像头读到的动作（约每 20 秒读一次）：" + " · ".join(f"{_word(w)}×{n}" for w, n in seen) if seen
-                 else "① 这段没有存下摄像头读到的动作。"]
-        if kind == "nearby":
-            q = "请判断：这个人是不是在宝宝身边、但没有动手照护？"
-            lines.append(_NAMED + "只是在宝宝身边。原因：摄像头判断这个人在宝宝身边，但没有读到碰着宝宝的动作（抱、喂、换尿布等）。")
-        elif exp is not None:
-            q = f"请判断：这段里这个人做过「{' 或 '.join(labels[a] for a in AGREES[exp])}」吗？"
-            support = name_support(it, fz)
-            if support in _SUPPORT_WORDS:
-                lines.append(_NAMED + _word(kind) + "，取自上面读到的、碰着宝宝的动作。" + _SUPPORT_WORDS[support])
-            else:  # say only what is known: no readings were kept, or they do not settle the name
-                lines.append(_NAMED + _word(kind) + ("。上面读到的动作里没有它，从存下的读数判断不了这个名字。" if seen else "。"))
-        else:
-            q = f"请判断：记录的名字「{_word(kind)}」对吗？"
-            lines.append(_NAMED + _word(kind) + "。")
+        i = it["i"]
+        rank[i] = ("differs", "unscored", "agrees").index(blind_state(fz, it, answers))
+        seen = read_words(it)
         said = ticks(answers.get(str(i)))
         if said is None:
-            lines.append("③ 盲评时没有作答")
+            blind = "盲评时没有作答"
         else:
-            words = [labels[k] + (f"：{texts[str(i)]}" if k == TEXT_ANSWER and texts.get(str(i)) else "") for k in said]
-            lines.append("③ 盲评时选的：" + " + ".join(words) + _BLIND_WORDS[state])
-        info[i] = {"q": q, "lines": lines}
+            blind = "盲评时选的：" + " + ".join(
+                labels[k] + (f"：{texts[str(i)]}" if k == TEXT_ANSWER and texts.get(str(i)) else "") for k in said)
+        info[i] = {"head": _SECOND_HEAD if seen else _SECOND_NONE, "lines": [blind],
+                   "rows": [f"{_word(w)} · 读到 {n} 次" for w, n in seen],
+                   "options": [[f"{w}:{k}", label, str(r * 3 + j + 1) if r < 3 else "", r]
+                               for r, (w, _) in enumerate(seen) for j, (k, label) in enumerate(SECOND_MARKS)]}
     d["items"] = [it | {"second": info[it["i"]]} for it in sorted(d["items"], key=lambda x: (rank[x["i"]], x["i"]))]
-    d["options"] = [[k, label, SECOND_KEYS[k]] for k, label in SECOND_MARKS]
-    d["single"] = list(_SECOND)
+    d["options"] = []
+    d["single"] = []
     d["text"] = {"answer": None, "label": "", "hint": "备注（可不填）"}
     d["second"] = {"title": " · second look", "intro": _SECOND_INTRO}
     return d
@@ -1342,7 +1327,7 @@ def index_html(A: ActStore) -> str:
         answered = len(mk["answers"])
         if mk["done"]:
             done_units.append((fz, mk))
-            seconds.append(second_tally(fz, mk, A.second(night, fz)))
+            seconds.append(second_tally(fz, A.second(night, fz)))
             state = "done"
             res = f"<a href='/act/{e(night)}/results'>results</a> · <a href='/act/{e(night)}/second'>second look</a>"
         else:
@@ -1406,9 +1391,14 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False, sec: 
                   f"<table><tr><th>clip</th><th>system said</th><th>text</th></tr>"
                   f"{wrote_rows or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>") if wrote else ""
     second_rows = "".join(
-        f"<tr><td>{it['i'] + 1}</td><td>{e(str(it['kind']))}</td><td>{e(marked.get(sec['marks'].get(str(it['i'])), ''))}</td>"
-        f"<td>{e(sec['notes'].get(str(it['i']), ''))}</td></tr>"
+        f"<tr><td>{it['i'] + 1}</td><td>"
+        + e(" · ".join(f"{_word(w)} {marked[m]}" for w, m in (sec["marks"].get(str(it["i"])) or {}).items()))
+        + f"</td><td>{e(sec['notes'].get(str(it['i']), ''))}</td></tr>"
         for it in fz["items"] if str(it["i"]) in sec["marks"] or str(it["i"]) in sec["notes"])
+    st2 = second_tally(fz, sec)
+    word_rows = "".join(
+        f"<tr><td>{e(_word(w))}</td><td>{c['right']}</td><td>{c['wrong']}</td><td>{c['cant_tell']}</td><td>{c['unmarked']}</td></tr>"
+        for w, c in sorted(st2["words"].items(), key=lambda x: (-sum(x[1].values()), x[0])))
     unscored = ", ".join(f"{e(k)} {n}" for k, n in t["unscored_kinds"].items()) or "none"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
@@ -1419,7 +1409,7 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False, sec: 
 <p>{e(ticks_text(t['ticks']))}</p>
 <p>{e(no_name_text(t['no_name']))}</p>
 <p>{e(split_text(t['split']))}</p>
-<p>{'<br>'.join(e(x) for x in second_lines(second_tally(fz, mk, sec)))}<br><a href='/act/{e(night)}/second'>Second look →</a></p>
+<p>{'<br>'.join(e(x) for x in second_lines(st2))}<br><a href='/act/{e(night)}/second'>Second look →</a></p>
 <p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
 <h3>What became of the day</h3>
 <table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
@@ -1431,8 +1421,10 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False, sec: 
 <h3>Where the answer differed</h3>
 <table><tr><th>clip</th><th>system said</th><th>reviewer said</th></tr>{miss or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>
 {wrote_html}
-<h3>Second look: marks and notes</h3>
-<table><tr><th>clip</th><th>system said</th><th>mark</th><th>note</th></tr>{second_rows or '<tr><td colspan=4 class=muted>none</td></tr>'}</table>
+<h3>Second look: the model's words, judged one by one</h3>
+<table><tr><th>word the model read</th><th>对</th><th>不对</th><th>看不清</th><th>not marked</th></tr>{word_rows or '<tr><td colspan=5 class=muted>none</td></tr>'}</table>
+<h3>Second look: marks and notes by clip</h3>
+<table><tr><th>clip</th><th>marks</th><th>note</th></tr>{second_rows or '<tr><td colspan=3 class=muted>none</td></tr>'}</table>
 </main></body></html>"""
 
 
@@ -1472,7 +1464,7 @@ If the box is empty, loses the person or jumps to someone else, use the answer a
 <p class="bad" id="vnote" hidden></p>
 <p class="muted" id="nobox" hidden>No box is available for this clip. If you cannot tell who it is, answer "看不清".</p>
 <p id="secondlines" class="muted" hidden style="white-space:pre-line;margin:10px 0 4px"></p>
-<p id="secondq" hidden style="font-size:16px;font-weight:600;margin:0 0 6px"></p>
+<p id="secondq" hidden style="font-size:16px;font-weight:600;margin:0"></p>
 <div class="choices" id="choices"></div>
 <input id="text" maxlength=""" + str(TEXT_MAX) + """ hidden style="width:100%;max-width:44em;padding:6px 8px;font-size:15px">
 <div class="bar"><button id="prev">← Back</button><button id="next">Next →</button><button id="done">Mark done</button></div>
@@ -1480,7 +1472,7 @@ If the box is empty, loses the person or jumps to someone else, use the answer a
 const D = __DATA__;
 const $ = id => document.getElementById(id);
 const v = $("v"), c = $("c"), ctx = c.getContext("2d");
-let cur = 0, part = 0, switching = false, finished = false, answers = {}, texts = {}, draft = {}, loaded = false, rate = 1;
+let cur = 0, part = 0, switching = false, finished = false, answers = {}, texts = {}, draft = {}, loaded = false, rate = 1, drawn = -1;
 const FROM_START = "▶ play from the start of the clip";
 const MARKS = "/act/" + D.night + (D.second ? "/second/marks" : "/marks");   // where this page's answers are read and saved
 $("title").textContent = "Activity check " + D.day + (D.second ? D.second.title : "");
@@ -1490,8 +1482,19 @@ function item(){ return D.items[cur]; }
 function P(){ return item().parts[part]; }  // a clip over a recording's end goes on in the next one: its parts, in order
 D.items.forEach(it => it.parts.forEach(p => { p.boxes.sort((a, b) => a[0] - b[0]); p.blue.sort((a, b) => a[0] - b[0]); }));
 if (D.has_blue) $("bluenote").hidden = false;
-D.options.forEach(o => { const b = document.createElement("button"); b.textContent = o[2].toUpperCase() + ". " + o[1]; b.dataset.v = o[0];
-  b.onclick = () => { b.blur(); toggle(o[0]); }; $("choices").appendChild(b); });
+// The answers on offer: the page's own, or on a page whose clips each bring theirs (D.second) the current clip's: there a
+// clip's answers come in rows (one row a word, three marks), and at most one answer of a row is ticked.
+const opts = () => (D.second ? item().second.options : D.options);
+const row = x => x.slice(0, x.lastIndexOf(":"));
+function button(o){ const b = document.createElement("button"); b.textContent = (o[2] ? o[2].toUpperCase() + ". " : "") + o[1]; b.dataset.v = o[0];
+  b.onclick = () => { b.blur(); toggle(o[0]); }; return b; }
+function choices(){ const ch = $("choices"); ch.replaceChildren();
+  if (!D.second) return D.options.forEach(o => ch.appendChild(button(o)));
+  item().second.rows.forEach((label, r) => { const line = document.createElement("div"), name = document.createElement("span");
+    line.style.cssText = "grid-column:1/-1;display:flex;gap:6px;align-items:center;flex-wrap:wrap"; name.textContent = label;
+    name.style.cssText = "min-width:14em;font-size:15px"; line.appendChild(name);
+    opts().filter(o => o[3] === r).forEach(o => line.appendChild(button(o))); ch.appendChild(line); }); }
+if (!D.second) choices();
 [1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
   b.onclick = () => { rate = r; v.playbackRate = r; marks(); }; $("rates").appendChild(b); });
 // The text box goes with one answer (D.text.answer) and shows only while that answer is ticked for the clip; on a page whose
@@ -1500,11 +1503,12 @@ D.options.forEach(o => { const b = document.createElement("button"); b.textConte
 // go with every save of their clip until one succeeds.
 const words = k => (k in draft ? draft[k] : texts[k] || "");
 function marks(){ const k = String(item().i), set = answers[k] || [], tx = $("text");
+  if (D.second && drawn !== cur) { drawn = cur; choices(); }
   document.querySelectorAll("#choices button").forEach(b => b.classList.toggle("on", set.includes(b.dataset.v)));
   document.querySelectorAll("#rates button").forEach(b => b.classList.toggle("on", Number(b.dataset.r) === rate));
   tx.hidden = !!D.done || !(D.text.answer === null || set.includes(D.text.answer));
   if (document.activeElement !== tx) tx.value = words(k);
-  if (D.second) { $("secondq").textContent = item().second.q; $("secondlines").textContent = item().second.lines.join("\\n"); }
+  if (D.second) { $("secondq").textContent = item().second.head; $("secondlines").textContent = item().second.lines.join("\\n"); }
   $("progress").textContent = "Clip " + (item().i + 1) + " of " + D.n + (D.second ? " (" + (cur + 1) + " in this order)" : "") +
     " · " + Object.keys(answers).length + " answered"; }
 function begin(){ switching = false; finished = false; $("vnote").hidden = true; const p = P(); v.currentTime = p.clip_from; v.playbackRate = rate;
@@ -1579,9 +1583,10 @@ function toggle(key){ if (D.done) return; if (!loaded) { status("Still loading s
   const k = String(item().i), before = answers[k] || [];
   let set;
   if (before.includes(key)) set = before.filter(x => x !== key);         // untick
+  else if (D.second) set = before.filter(x => row(x) !== row(key)).concat([key]);   // one mark a word
   else if (D.single.includes(key)) set = [key];                          // can't tell / the box answer: alone
   else set = before.filter(x => !D.single.includes(x)).concat([key]);    // an activity clears them
-  set = D.options.map(o => o[0]).filter(x => set.includes(x));           // the buttons' order
+  set = opts().map(o => o[0]).filter(x => set.includes(x));              // the buttons' order
   if (set.length) answers[k] = set; else delete answers[k];
   if (D.text.answer !== null && !set.includes(D.text.answer)) { delete texts[k]; delete draft[k]; }   // the words go with their answer
   marks(); save(item().i, set); }
@@ -1614,7 +1619,7 @@ document.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT") 
   if (k === "ArrowLeft") return $("prev").onclick(); if (k === "ArrowRight") return $("next").onclick();
   if (k === " ") { ev.preventDefault(); return replay(); }
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;   // a browser shortcut (Ctrl+W, Cmd+1), not an answer
-  const o = D.options.find(o => o[2] === k.toLowerCase()); if (o) toggle(o[0]); });
+  const o = opts().find(o => o[2] && o[2] === k.toLowerCase()); if (o) toggle(o[0]); });
 fetch(MARKS).then(r => r.json()).then(m => { answers = m.answers || {}; texts = m.texts || {}; if (!$("reviewer").value) $("reviewer").value = m.reviewer || "";
   loaded = true; const first = D.items.findIndex(it => !(String(it.i) in answers)); cur = first < 0 ? 0 : first; load();
   })

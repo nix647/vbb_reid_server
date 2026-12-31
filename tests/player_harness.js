@@ -11,7 +11,7 @@ function make() {
   const els = {}, listeners = {}, raf = [], fetched = [], drawn = [], docListeners = {}, held = [], hold = { on: false },
     saved = { answers: {}, texts: {} }, fail = { next: 0 }, confirms = [];
   const mk = id => els[id] || (els[id] = { id, textContent: "", className: "", hidden: false, value: "", tagName: "DIV", dataset: {},
-    children: [], classList: { toggle() {} }, appendChild(c) { this.children.push(c); }, onclick: null, onchange: null,
+    children: [], style: {}, classList: { toggle() {} }, appendChild(c) { this.children.push(c); }, replaceChildren() { this.children.length = 0; }, onclick: null, onchange: null,
     blur() {}, disabled: false });
   const v = mk("v");
   Object.assign(v, { paused: true, ended: false, readyState: 0, duration: NaN, _t: 0, playbackRate: 1, muted: true, videoWidth: 1920,
@@ -190,14 +190,19 @@ const text = el => (el && el.textContent) || "";
     hold.on = false;
     while (held.length) { held.shift()(); await settle(); await settle(); }
     out.texts_sent = posts().filter(f => f.body && "text" in f.body).length;
-  } else if (scenario === "second") {               // the second look: three marks, its own address, no "Mark done"
-    out.labels = els.choices.children.map(b => b.textContent);
-    out.done_hidden = els.done.hidden; out.howto = text(els.howto); out.q = text(els.secondq); out.title = text(els.title);
+  } else if (scenario === "second") {               // the second look: a row a word, three marks a row, its own address
+    const rows = () => els.choices.children.map(r => r.children.map(c => c.textContent));
+    out.rows = rows();
+    out.done_hidden = els.done.hidden; out.howto = text(els.howto); out.head = text(els.secondq); out.title = text(els.title);
     out.text_hidden = els.text.hidden; out.hint = els.text.placeholder;
-    key("1"); await settle(); key("2"); await settle(); key("2"); await settle();   // right, wrong, then unmarked
+    key("1"); await settle(); key("2"); await settle(); key("4"); await settle(); key("2"); await settle();
     els.text.value = "备注"; els.text.onchange(); await settle();
     out.posts = posts().map(f => [f.url, f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
     out.gets = fetched.filter(f => f.method === "GET").map(f => f.url);
+    els.next.onclick(); await settle();
+    out.rows_of_the_next_clip = rows();
+    key("3"); await settle();
+    out.next_post = posts().slice(-1).map(f => [f.url, f.body.i, f.body.answer, "text" in f.body ? f.body.text : null])[0];
   } else if (scenario === "switch") {               // control: a normal two-part clip
     v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
     out.start = v._t;

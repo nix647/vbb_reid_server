@@ -997,96 +997,69 @@ def test_photo_and_other_are_answers_the_system_has_no_name_for_counted_only_whe
 
 
 # ---------------------------------------------------------- the second look (#104, owner 2026-12-17) --
-SECOND = {"marks": {"0": "right", "1": "right", "2": "wrong", "3": "right", "4": "right", "5": "wrong", "6": "cant_tell",
-                    "7": "right", "9": "right", "10": "wrong", "12": "right"}, "notes": {}}
-SECOND_SUPPORT = {"holds": {"right": 2, "wrong": 1, "cant_tell": 0, "unmarked": 0},
-                  "unsure": {"right": 2, "wrong": 2, "cant_tell": 1, "unmarked": 1},
-                  "nearby": {"right": 1, "wrong": 0, "cant_tell": 0, "unmarked": 1},
-                  "unknown": {"right": 1, "wrong": 0, "cant_tell": 0, "unmarked": 0}}
-SECOND_MOVED = {"differs": {"right": 2, "wrong": 1, "cant_tell": 1, "unmarked": 1},
-                "agrees": {"right": 4, "wrong": 1, "cant_tell": 0, "unmarked": 0},
-                "unscored": {"right": 1, "wrong": 1, "cant_tell": 0, "unmarked": 1}}
-SECOND_LINES = ["Second look, with the system's answer shown (not a blind score): 11 of 13 clips marked.",
-                "Name backed by its readings: judged right in 2 of 3 clips.",
-                "Name unsure (one reading carries it, the activity's other readings say something else): judged right in "
-                "2 of 4 clips; 1 看不清, 1 not marked.",
-                "No hands-on name (nearby): judged right in 1 of 1 clips; 1 not marked.",
-                "Where the blind answer differed (5 clips): 2 right, 1 wrong, 1 看不清, 1 not marked. Where it agreed "
-                "(5 clips): 4 right, 1 wrong, 0 看不清, 0 not marked. Not scored in the blind pass (3 clips): 1 right, "
-                "1 wrong, 0 看不清, 1 not marked.",
-                "1 marked clip carries no word counts for its name and is left out of the three lines above."]
+# owner 2026-12-17: "show the model's verdict, so the reviewer can also mark if the model's verdict is correct or not".
+# owner 2026-12-31, on a page that asked about the record's name for the stay: "What do I really need to judge?! your
+# question or what the model said?!" So each word the model read in a clip is one judgement, and nothing else is asked.
+def _words_unit():
+    items = [_ita(0, "73", "nearby", {"chores": 1}), _ita(1, "73", "soothing", {"other": 2, "soothing": 1}),
+             _ita(2, "73", "holding", {"holding": 3}), _it(3, "73", "holding"),
+             _ita(4, "73", "holding", {"holding": 1, "chores": 1, "walking": 1, "idle": 1})]
+    fz = _unit("73", [it | {"parts": []} for it in items], {"holding": 3})
+    return fz, {"0": ["soothing"], "1": ["cleaning"], "2": ["holding"], "3": ["cant_tell"]}
 
 
-def test_the_second_look_counts_by_the_same_three_groups_and_by_what_the_blind_answer_was():
-    # owner 2026-12-17: "show the model's verdict, so the reviewer can also mark if the model's verdict is correct or not
-    # ... the current score may not reflect the real accuracy"
-    fz, answers = _support_unit()
-    st = act.second_tally(fz, {"answers": answers}, SECOND)
-    assert st == {"support": SECOND_SUPPORT, "moved": SECOND_MOVED, "marked": 11, "clips": 13}
-    assert act.second_lines(st) == SECOND_LINES
-    # every drawn clip is in exactly one row of the blind split; a name the check does not score is in no group
-    assert sum(sum(c.values()) for c in st["moved"].values()) == 13
-    assert sum(sum(c.values()) for c in st["support"].values()) == 12
+def test_the_second_look_counts_each_word_the_model_read_as_one_judgement():
+    fz, _ = _words_unit()
+    assert [act.read_words(it) for it in fz["items"]] == [
+        [("chores", 1)], [("other", 2), ("soothing", 1)], [("holding", 3)], [],
+        [("chores", 1), ("holding", 1), ("idle", 1), ("walking", 1)]]     # most often first, then by the word
+    sec = {"marks": {"0": {"chores": "right"}, "1": {"other": "wrong", "soothing": "cant_tell"}, "2": {"holding": "right"},
+                     "4": {"holding": "wrong"}}}
+    st = act.second_tally(fz, sec)
+    assert st["pairs"] == 8 and st["marked"] == 5 and st["total"] == {"right": 2, "wrong": 2, "cant_tell": 1, "unmarked": 3}
+    assert st["words"]["chores"] == {"right": 1, "wrong": 0, "cant_tell": 0, "unmarked": 1}
+    assert st["words"]["holding"] == {"right": 1, "wrong": 1, "cant_tell": 0, "unmarked": 0}
+    assert set(st["words"]) == {"chores", "other", "soothing", "holding", "idle", "walking"}
+    assert act.second_lines(st) == [
+        "Second look, the model's words judged one by one (not a blind score): 5 of 8 words marked.",
+        "The model's word was right in 2 of 4 judged; 1 看不清, 3 not marked."]
     two = act.pooled_second([st, st])
-    assert two["marked"] == 22 and two["clips"] == 26 and two["support"]["unsure"] == {k: 2 * n for k, n in
-                                                                                    SECOND_SUPPORT["unsure"].items()}
-    assert two["moved"]["differs"]["right"] == 4 and act.pooled_second([st]) == st
-    none = act.second_tally(fz, {"answers": answers}, {"marks": {}, "notes": {}})
-    assert none["marked"] == 0 and act.second_lines(none) == ["Second look, with the system's answer shown: no clip marked yet."]
-    assert act.second_lines(act.pooled_second([])) == ["Second look, with the system's answer shown: no clip marked yet."]
-    odd = act.second_tally(fz, {"answers": answers}, {"marks": {"0": "holding", "1": ["right"], "99": "right"}, "notes": {}})
-    assert odd["marked"] == 0  # a mark that is not one of the three, or for no clip of the unit, counts for nothing
+    assert two["pairs"] == 16 and two["marked"] == 10 and two["words"]["holding"]["right"] == 2 and act.pooled_second([st]) == st
+    none = ["Second look, the model's words judged one by one: no word marked yet."]
+    assert act.second_lines(act.second_tally(fz, {"marks": {}})) == none and act.second_lines(act.pooled_second([])) == none
+    # a mark for a word the model did not read there, a mark that is not one of the three, a mark in the shape of before
+    # (one mark a clip, for the record's name), or for no clip of the unit: counts for nothing
+    odd = {"marks": {"0": {"holding": "right", "chores": "yes"}, "1": "right", "2": ["right"], "99": {"chores": "right"}}}
+    assert act.second_tally(fz, odd)["marked"] == 0
+    assert "system" not in " ".join(act.second_lines(st) + none).lower()
 
 
-def test_what_the_second_look_says_about_a_clip_and_which_clips_come_first():
-    fz, answers = _support_unit()
-    d = act.second_data(UNIT, fz | {"items": [it | {"parts": []} for it in fz["items"]]},
-                        {"answers": answers, "texts": {}})
-    assert [it["i"] for it in d["items"]] == [1, 3, 5, 6, 8, 10, 11, 12, 0, 2, 4, 7, 9]  # differed, not scored, agreed
-    assert d["done"] is False and d["options"] == [["right", "对", "1"], ["wrong", "不对", "2"], ["cant_tell", "看不清", "3"]]
-    assert d["single"] == ["right", "wrong", "cant_tell"]  # one mark per clip
+def test_what_the_second_look_puts_up_for_a_clip_and_which_clips_come_first():
+    fz, answers = _words_unit()
+    d = act.second_data(UNIT, fz, {"answers": answers, "texts": {}})
+    assert [it["i"] for it in d["items"]] == [0, 1, 3, 4, 2]   # the blind answer differed, was not scored, agreed
+    assert d["done"] is False and d["options"] == [] and d["single"] == []
     assert d["text"] == {"answer": None, "label": "", "hint": "备注（可不填）"}
     assert set(d["second"]) == {"title", "intro"}  # the saved marks are read from the second look's own address
     assert "not a blind score" in d["second"]["intro"] and "differed come first" in d["second"]["intro"]
     by = {it["i"]: it["second"] for it in d["items"]}
-    # in the order it happened: what the camera read, what name the record made of that and why, the blind answer; the
-    # question asks for a judgement and never says "the system says" of a name the record derived (owner 2026-12-31: a
-    # nearby clip read "no hands-on care" over "chores x1" and "so what did the model say?")
-    assert by[3]["q"] == "请判断：这段里这个人做过「安抚」吗？"
-    assert by[3]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：其它（other）×3 · 安抚（soothing）×1",
-                              "② 记录给这段起的名字：安抚（soothing），取自上面读到的、碰着宝宝的动作。这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
-                              "③ 盲评时选的：清洁护理（和这个名字不一致）"]
-    assert by[0]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：抱着宝宝（holding）×3", "② 记录给这段起的名字：抱着宝宝（holding），取自上面读到的、碰着宝宝的动作。这个名字有读数支持。",
-                              "③ 盲评时选的：抱着宝宝（和这个名字一致）"]
-    assert by[7]["q"] == "请判断：这个人是不是在宝宝身边、但没有动手照护？"
-    assert by[7]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×1",
-                              "② 记录给这段起的名字：只是在宝宝身边。原因：摄像头判断这个人在宝宝身边，但没有读到碰着宝宝的动作（抱、喂、换尿布等）。",
-                              "③ 盲评时选的：只是在宝宝身边（和这个名字一致）"]
-    assert by[9]["lines"] == ["① 这段没有存下摄像头读到的动作。", "② 记录给这段起的名字：抱着宝宝（holding）。",   # nothing is claimed about the name
-                              "③ 盲评时选的：抱着宝宝（和这个名字一致）"]
-    assert by[10]["lines"][-1] == "③ 盲评时选的：看不清" and by[11]["lines"][-1] == "③ 盲评时没有作答"
-    assert by[12]["q"] == "请判断：记录的名字「做杂务（chores）」对吗？"   # a name the check does not score: as the record holds it
-    assert by[12]["lines"][1] == "② 记录给这段起的名字：做杂务（chores）。"
-    assert by[2]["lines"][-1] == "③ 盲评时选的：换尿布 + 清洁护理（和这个名字一致）"
-    assert not any("系统说" in x for v in by.values() for x in [v["q"], *v["lines"]])
-    other = act.second_data(UNIT, fz | {"items": [fz["items"][1] | {"parts": []}]},
-                            {"answers": {"1": ["other"]}, "texts": {"1": "在拍照"}})
-    assert other["items"][0]["second"]["lines"][-1] == "③ 盲评时选的：其它：在拍照（和这个名字不一致）"
-    # the question asks what the blind pass asked: whether one of the answers that agree with the name happened. So a name
-    # the page has one button for with another (穿衣 / 擦干, 洗澡 / 水中扶抱) is asked about as that button, and in a unit
-    # drawn while feeding and burping were one activity, feeding is asked about as either
-    clips = [_ita(0, "73", "feeding", {"feeding": 1}), _ita(1, "73", "dressing", {"dressing": 2}),
-             _ita(2, "73", "bathing", {"bathing": 2}), _ita(3, "73", "holding", {"chores": 2})]
-    clips = [c | {"parts": []} for c in clips]
-    for old, feeding in ((True, "喂奶 或 拍嗝"), (False, "喂奶")):
-        d = act.second_data(UNIT, _unit("73", clips, {"feeding": 1}, old=old), {"answers": {"0": ["burping"]}})
-        q = {it["i"]: it["second"] for it in d["items"]}
-        assert q[0]["q"] == "请判断：这段里这个人做过「" + feeding + "」吗？"
-        assert q[0]["lines"][-1] == "③ 盲评时选的：拍嗝" + ("（和这个名字一致）" if old else "（和这个名字不一致）")
-        assert q[1]["q"] == "请判断：这段里这个人做过「穿衣 / 擦干」吗？" and q[2]["q"] == "请判断：这段里这个人做过「洗澡 / 水中扶抱」吗？"
-        assert q[1]["lines"][1].startswith("② 记录给这段起的名字：穿衣（dressing），")   # the record's own word stays in sight
-        assert q[3]["lines"][:2] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×2",
-                                     "② 记录给这段起的名字：抱着宝宝（holding）。上面读到的动作里没有它，从存下的读数判断不了这个名字。"]
+    assert all(set(v) == {"head", "lines", "rows", "options"} for v in by.values())
+    # the clip the owner asked about: the model said one thing, chores, and that is the one thing judged
+    assert by[0] == {"head": "模型读到这个人在（约每 20 秒读一次）：", "lines": ["盲评时选的：安抚"], "rows": ["做杂务（chores） · 读到 1 次"],
+                     "options": [["chores:right", "对", "1", 0], ["chores:wrong", "不对", "2", 0], ["chores:cant_tell", "看不清", "3", 0]]}
+    assert by[1]["rows"] == ["其它（other） · 读到 2 次", "安抚（soothing） · 读到 1 次"]
+    assert [o[0] for o in by[1]["options"]] == ["other:right", "other:wrong", "other:cant_tell",
+                                                "soothing:right", "soothing:wrong", "soothing:cant_tell"]
+    assert [o[2] for o in by[1]["options"]] == ["1", "2", "3", "4", "5", "6"] and [o[3] for o in by[1]["options"]] == [0, 0, 0, 1, 1, 1]
+    assert [o[2] for o in by[4]["options"]] == ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "", ""]   # a fourth word: by click
+    assert by[3] == {"head": "这段没有存下模型读到的动作，没有可判断的。", "lines": ["盲评时选的：看不清"], "rows": [], "options": []}
+    assert by[4]["lines"] == ["盲评时没有作答"]
+    # nothing the record made of the readings is put up: no name of the stay, no question, no "the system says"
+    text = json.dumps(d, ensure_ascii=False)
+    for word in ("只是在宝宝身边", "动手照护", "请判断", "系统", "记录", "名字", "nearby", '"q"', "？"):
+        assert word not in text, word
+    other = act.second_data(UNIT, fz, {"answers": {"1": ["other"]}, "texts": {"1": "在拍照"}})
+    assert {it["i"]: it["second"]["lines"] for it in other["items"]}[1] == ["盲评时选的：其它：在拍照"]
 
 
 # ------------------------------------------------------------------------------------ server --
@@ -1482,8 +1455,8 @@ def test_results_list_what_was_written_for_other_and_never_as_markup(served):
 
 
 def _second(base, i=None, mark=None, unit=UNIT, **more):
-    """A second-look mark as the page sends it: the clip's whole set (one mark, or none)."""
-    body = ({"i": i, "answer": [] if mark is None else [mark]} if i is not None else {}) | more
+    """A clip's second-look marks as the page sends them: the clip's whole set of ``word:mark`` (a list, one, or none)."""
+    body = ({"i": i, "answer": [] if mark is None else mark if isinstance(mark, list) else [mark]} if i is not None else {}) | more
     return _req(f"{base}/act/{unit}/second/marks", json.dumps(body).encode(), REVIEW, "POST")
 
 
@@ -1498,12 +1471,12 @@ def test_the_second_look_is_refused_until_the_unit_is_done_and_leaves_nothing_be
     unit = root / "act" / UNIT
     assert _answer(base, 0, ["holding"])[0] == 200 and _answer(base, 1, ["bath"])[0] == 200  # answered, not done
     for code, body, _ in (_req(f"{base}/act/{UNIT}/second"), _req(f"{base}/act/{UNIT}/second/marks"),
-                          _second(base, 0, "right"), _second(base, 0, None, text="note"),
+                          _second(base, 0, "holding:right"), _second(base, 0, None, text="note"),
                           _req(f"{base}/act/{UNIT}/second/marks", b"{not json", REVIEW, "POST"),   # refused before it is read
                           _req(f"{base}/act/{UNIT}/second/marks", b"[]", REVIEW, "POST")):
         assert (code, body) == (403, b"the second look opens when the unit is marked done")
     with pytest.raises(act.NotDone):  # the store refuses on its own too, whoever calls it
-        act.ActStore(root).save_second(UNIT, fz, {"i": 0, "answer": ["right"]})
+        act.ActStore(root).save_second(UNIT, fz, {"i": 0, "answer": ["holding:right"]})
     assert sorted(p.name for p in unit.iterdir()) == ["act_marks.json", "act_marks.log", "frozen.json"]  # nothing written
     assert "second look" not in _req(f"{base}/act")[1].decode()       # the list links to it for done units only
     assert _req(f"{base}/act/9_2026-01-01_73/second")[0] == 404
@@ -1512,7 +1485,7 @@ def test_the_second_look_is_refused_until_the_unit_is_done_and_leaves_nothing_be
     assert f"/act/{UNIT}/second" in _req(f"{base}/act")[1].decode()
 
 
-def test_the_second_look_shows_what_the_system_said_and_still_no_link_no_person_and_the_blind_page_nothing(served):
+def test_the_second_look_shows_what_the_model_read_and_still_no_link_no_person_and_the_blind_page_nothing(served):
     base, root, _, fz = served
     kinds = {it["kind"]: it["i"] for it in fz["items"]}
     _finish(base, fz, {"supporting_in_water": ["bath"], "bathing": ["soothing"], "holding": ["cant_tell"]})
@@ -1523,54 +1496,63 @@ def test_the_second_look_shows_what_the_system_said_and_still_no_link_no_person_
                                          "items", "second"}
     assert [it["i"] for it in data["items"]] == [kinds["bathing"], kinds["holding"], kinds["supporting_in_water"]]
     by = {it["i"]: it["second"] for it in data["items"]}
-    assert by[kinds["bathing"]]["q"] == "请判断：这段里这个人做过「洗澡 / 水中扶抱」吗？"
-    assert by[kinds["bathing"]]["lines"][-1] == "③ 盲评时选的：安抚（和这个名字不一致）"
-    assert by[kinds["holding"]]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×1 · 抱着宝宝（holding）×1",
-                                             "② 记录给这段起的名字：抱着宝宝（holding），取自上面读到的、碰着宝宝的动作。这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
-                                             "③ 盲评时选的：看不清"]
-    assert page.index('id="secondlines"') < page.index('id="secondq"') < page.index('id="choices"')  # read, then judge
+    assert by[kinds["bathing"]]["rows"] == ["抱着宝宝（holding） · 读到 3 次"] and by[kinds["bathing"]]["lines"] == ["盲评时选的：安抚"]
+    assert by[kinds["holding"]]["rows"] == ["做杂务（chores） · 读到 1 次", "抱着宝宝（holding） · 读到 1 次"]
+    assert [o[0] for o in by[kinds["holding"]]["options"]][::3] == ["chores:right", "holding:right"]
+    assert page.index('id="secondlines"') < page.index('id="secondq"') < page.index('id="choices"')
     for it in data["items"]:
-        assert set(it) == {"i", "parts", "second"} and set(it["second"]) == {"q", "lines"}
+        assert set(it) == {"i", "parts", "second"} and set(it["second"]) == {"head", "lines", "rows", "options"}
         assert it["parts"][0]["video"] == f"/act/{UNIT}/video/{it['i']}/0"
+    # the record's name for the stay is not on the page (the bathing clip is not asked about bathing), nor any question
+    for word in ("bathing", "supporting_in_water", "系统说", "请判断", "只是在宝宝身边"):
+        assert word not in json.dumps([it["second"] for it in data["items"]], ensure_ascii=False), word
     # the footage still comes through the unit's own route, and who the person is stays in frozen.json
     hidden = ["actor", "person-", "secret", "m|p", "settled", '"activity"', '"tracks"', '"prov"', "activity_id", "room_id",
               "truncated", IMAGE_PREFIX, "upvbbv", "evidence/", ".mp4"]
     for path in (f"/act/{UNIT}/second", f"/act/{UNIT}/second/marks"):
         text = _req(base + path)[1].decode() + json.dumps(_req(base + path)[2])
         assert not [s for s in hidden if s in text], path
-    blind = _req(f"{base}/act/{UNIT}")[1].decode()   # the unit's own page stays as it was: nothing the system said
-    assert not [s for s in (*SECRET_KINDS, *hidden, '"second"', "系统") if s in blind]
+    blind = _req(f"{base}/act/{UNIT}")[1].decode()   # the unit's own page stays as it was: nothing the model read
+    assert not [s for s in (*SECRET_KINDS, *hidden, '"second"', "系统", "模型") if s in blind]
     assert "second" not in _data(blind) and _data(blind)["done"] is True
 
 
 def test_second_look_marks_save_apart_and_never_touch_the_blind_answers(served):
     base, root, _, fz = served
     unit = root / "act" / UNIT
+    k = {it["kind"]: it["i"] for it in fz["items"]}
+    two, one, other = k["holding"], k["bathing"], k["supporting_in_water"]   # two words (chores, holding); one word (holding)
     _finish(base, fz, {"supporting_in_water": ["bath"], "bathing": ["soothing"], "holding": ["cant_tell"]})
     before = {f: (unit / f).read_bytes() for f in ("act_marks.json", "act_marks.log", "frozen.json")}
     t0 = act.tally(fz, json.loads(before["act_marks.json"]))
-    assert _second(base, 0, "right", reviewer="me")[0] == 200
-    code, body, _ = _second(base, 0, "wrong", text="  抱着，\n不是洗澡 ")
-    assert code == 200 and json.loads(body) == {"answers": {"0": ["wrong"]}, "texts": {"0": "抱着， 不是洗澡"}, "reviewer": "me"}
-    assert _second(base, 1, None, text="只有备注")[0] == 200            # a note on a clip without a mark
-    assert _second(base, 2, "cant_tell")[0] == 200 and _second(base, 2, None)[0] == 200   # marked, then unmarked
+    assert _second(base, two, "holding:right", reviewer="me")[0] == 200
+    code, body, _ = _second(base, two, ["holding:wrong", "chores:right"], text="  在擦桌子，\n没抱 ")
+    assert code == 200 and json.loads(body) == {"answers": {str(two): ["chores:right", "holding:wrong"]},   # the words' order
+                                                "texts": {str(two): "在擦桌子， 没抱"}, "reviewer": "me"}
+    assert _second(base, one, None, text="只有备注")[0] == 200            # a note on a clip without a mark
+    assert _second(base, other, "holding:cant_tell")[0] == 200 and _second(base, other, None)[0] == 200   # marked, then unmarked
     saved = json.loads((unit / "act_second.json").read_text())
-    assert saved["marks"] == {"0": "wrong"} and saved["notes"] == {"0": "抱着， 不是洗澡", "1": "只有备注"}
+    assert saved["marks"] == {str(two): {"chores": "right", "holding": "wrong"}}
+    assert saved["notes"] == {str(two): "在擦桌子， 没抱", str(one): "只有备注"}
     assert saved["reviewer"] == "me" and isinstance(saved["updated_at"], int)
     log = [json.loads(x) for x in (unit / "act_second.log").read_text().splitlines()]
-    assert [(r["i"], r["mark"], r["replaced"]["mark"]) for r in log] == [(0, "right", None), (0, "wrong", "right"), (1, None, None),
-                                                                         (2, "cant_tell", None), (2, None, "cant_tell")]
-    assert log[1]["note"] == "抱着， 不是洗澡" and log[1]["replaced"]["note"] is None and log[0]["reviewer"] == "me"
-    assert _second(base, 0, "wrong", text="")[0] == 200                # an empty note clears it; the mark stays
-    assert json.loads(_req(f"{base}/act/{UNIT}/second/marks")[1]) == {"answers": {"0": ["wrong"]}, "texts": {"1": "只有备注"},
-                                                                      "reviewer": "me"}
+    assert [(r["i"], r["marks"], r["replaced"]["marks"]) for r in log] == [
+        (two, {"holding": "right"}, None), (two, {"chores": "right", "holding": "wrong"}, {"holding": "right"}),
+        (one, None, None), (other, {"holding": "cant_tell"}, None), (other, None, {"holding": "cant_tell"})]
+    assert log[1]["note"] == "在擦桌子， 没抱" and log[1]["replaced"]["note"] is None and log[0]["reviewer"] == "me"
+    assert _second(base, two, ["chores:right", "holding:wrong"], text="")[0] == 200   # an empty note clears it; the marks stay
+    assert json.loads(_req(f"{base}/act/{UNIT}/second/marks")[1]) == {
+        "answers": {str(two): ["chores:right", "holding:wrong"]}, "texts": {str(one): "只有备注"}, "reviewer": "me"}
     state = (unit / "act_second.json").read_bytes()
-    for bad in ({"i": 0, "answer": ["holding"]}, {"i": 0, "answer": ["right", "wrong"]}, {"i": 0, "answer": "right"},
-                {"i": 3, "answer": ["right"]}, {"i": "0", "answer": ["right"]}, {"i": True, "answer": ["right"]},
-                {"i": 0}, {"answer": ["right"]}, {"i": 0, "answer": ["right"], "text": "x" * 201},
-                {"i": 0, "answer": ["right"], "text": 5}, {"done": True}, []):
+    for bad in ({"i": two, "answer": ["right"]},                             # a mark with no word: the shape of before
+                {"i": two, "answer": ["holding:yes"]}, {"i": two, "answer": ["holding:right", "holding:wrong"]},   # two marks, one word
+                {"i": one, "answer": ["chores:right"]},                     # a word the model did not read in that clip
+                {"i": two, "answer": ["bathing:right"]}, {"i": two, "answer": "holding:right"}, {"i": two, "answer": [5]},
+                {"i": 3, "answer": ["holding:right"]}, {"i": "0", "answer": ["holding:right"]}, {"i": True, "answer": ["holding:right"]},
+                {"i": two}, {"answer": ["holding:right"]}, {"i": two, "answer": ["holding:right"], "text": "x" * 201},
+                {"i": two, "answer": ["holding:right"], "text": 5}, {"done": True}, []):
         assert _req(f"{base}/act/{UNIT}/second/marks", json.dumps(bad).encode(), REVIEW, "POST")[0] == 400, bad
-    ok = json.dumps({"i": 0, "answer": ["right"]}).encode()
+    ok = json.dumps({"i": two, "answer": ["holding:right"]}).encode()
     assert _req(f"{base}/act/{UNIT}/second/marks", ok, {"Content-Type": "application/json"}, "POST")[0] == 403  # no X-Review
     assert _req(f"{base}/act/9_2026-01-01_73/second/marks", ok, REVIEW, "POST")[0] == 404
     assert _req(f"{base}/act/{UNIT}/second/other", ok, REVIEW, "POST")[0] in (403, 404)
@@ -1578,14 +1560,16 @@ def test_second_look_marks_save_apart_and_never_touch_the_blind_answers(served):
     # the blind pass is exactly what it was: its file, its log, the draw, and so its score
     assert {f: (unit / f).read_bytes() for f in before} == before
     assert act.tally(fz, act.ActStore(root).marks(UNIT)) == t0
-    (unit / "act_second.json").write_text(json.dumps({"marks": {"0": "wrong", "1": "holding", "2": ["right"], "7": "right"},
-                                                      "notes": {"0": 5, "1": "ok"}}))
-    assert json.loads(_req(f"{base}/act/{UNIT}/second/marks")[1]) == {"answers": {"0": ["wrong"]}, "texts": {"1": "ok"},
-                                                                      "reviewer": ""}   # odd saved values read as nothing
+    # odd saved values read as nothing; so does a mark of before 2026-12-31 (one a clip, for the record's name): its note stays
+    (unit / "act_second.json").write_text(json.dumps({"marks": {str(two): {"chores": "wrong", "bathing": "right", "holding": 5},
+                                                                str(one): "right", str(other): ["right"], "7": {"holding": "right"}},
+                                                      "notes": {str(two): 5, str(one): "ok"}}))
+    assert json.loads(_req(f"{base}/act/{UNIT}/second/marks")[1]) == {"answers": {str(two): ["chores:wrong"]},
+                                                                      "texts": {str(one): "ok"}, "reviewer": ""}
     # a damaged file of marks is shown as no marks, and is never written over: the marks in it may still be recovered
-    cut = '{"marks": {"0": "wro'
+    cut = '{"marks": {"0": {"hol'
     (unit / "act_second.json").write_text(cut)
-    code, body, _ = _second(base, 1, "right")
+    code, body, _ = _second(base, one, "holding:right")
     assert code == 400 and "cannot be read" in json.loads(body)["error"] and (unit / "act_second.json").read_text() == cut
     assert json.loads(_req(f"{base}/act/{UNIT}/second/marks")[1])["answers"] == {}
     assert _req(f"{base}/act/{UNIT}/results")[0] == 200 and _req(f"{base}/act")[0] == 200 and _req(f"{base}/act/{UNIT}/second")[0] == 200
@@ -1595,22 +1579,24 @@ def test_results_and_the_list_show_the_second_look_beside_the_blind_score_and_it
     base, root, _, fz = served
     kinds = {it["kind"]: it["i"] for it in fz["items"]}
     _finish(base, fz, {"supporting_in_water": ["bath"], "bathing": ["soothing"], "holding": ["cant_tell"]})
-    first = "Second look, with the system's answer shown: no clip marked yet."
+    first = "Second look, the model's words judged one by one: no word marked yet."
     for path in (f"/act/{UNIT}/results", "/act"):
         assert first in html.unescape(_req(base + path)[1].decode())
-    assert _second(base, kinds["bathing"], "right", text="<i>先洗澡</i>后安抚")[0] == 200
-    assert _second(base, kinds["holding"], "wrong")[0] == 200
+    assert _second(base, kinds["bathing"], "holding:right", text="<i>先洗澡</i>后安抚")[0] == 200
+    assert _second(base, kinds["holding"], ["chores:right", "holding:wrong"])[0] == 200
+    assert _second(base, kinds["supporting_in_water"], None, text="只有备注")[0] == 200
     raw = _req(f"{base}/act/{UNIT}/results")[1].decode()
     assert "<i>先洗澡" not in raw
     text = html.unescape(raw)
-    assert "Second look, with the system's answer shown (not a blind score): 2 of 3 clips marked." in text
-    assert "Name unsure (one reading carries it, the activity's other readings say something else): judged right in 0 of 1 " \
-           "clips." in text
-    assert "Where the blind answer differed (1 clips): 1 right, 0 wrong, 0 看不清, 0 not marked." in text
-    assert f"href='/act/{UNIT}/second'" in raw and "<td>对</td><td><i>先洗澡</i>后安抚</td>" in text
-    assert text.index("Overall agreement") < text.index("Second look, with")  # below the blind figures, never among them
-    page = html.unescape(_req(f"{base}/act")[1].decode())
-    assert "Second look, with the system's answer shown (not a blind score): 2 of 3 clips marked." in page
+    head = "Second look, the model's words judged one by one (not a blind score): 3 of 4 words marked."
+    assert head in text and "The model's word was right in 2 of 3 judged; 1 not marked." in text
+    assert "<tr><td>抱着宝宝（holding）</td><td>1</td><td>1</td><td>0</td><td>1</td></tr>" in text   # by word
+    assert "<tr><td>做杂务（chores）</td><td>1</td><td>0</td><td>0</td><td>0</td></tr>" in text
+    assert f"href='/act/{UNIT}/second'" in raw and "<td>抱着宝宝（holding） 对</td><td><i>先洗澡</i>后安抚</td>" in text
+    assert "<td>做杂务（chores） 对 · 抱着宝宝（holding） 不对</td><td></td>" in text
+    assert "<td></td><td>只有备注</td>" in text                               # a note without a mark is listed too
+    assert text.index("Overall agreement") < text.index("Second look, the model's")  # below the blind figures, never among them
+    assert head in html.unescape(_req(f"{base}/act")[1].decode())
 
 
 def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_scored(served):
@@ -2100,6 +2086,9 @@ def _player(tmp_path, scenario, parts, n_items=1, second=False, done=False):
     fz = {"day": DAY, "items": [{"i": i, "kind": "holding", "expected": "holding", "parts": [
         {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
         for j, (a, b) in enumerate(parts)]} for i in range(n_items)]}
+    if second:   # the words the model read: two in the first clip, one in the next
+        for it in fz["items"]:
+            it["activity"] = {"kind": "holding", "actions": {"holding": 2, "chores": 1} if it["i"] == 0 else {"other": 1}}
     data = act.second_data("5_2026-11-27_73", fz, {"answers": {}, "texts": {}}) if second \
         else act.page_data("5_2026-11-27_73", fz, done)
     page = act.night_html(data)
@@ -2190,15 +2179,22 @@ def test_the_text_box_shows_with_other_saves_on_its_own_and_done_reminds_of_an_o
 
 
 @needs_node
-def test_the_second_looks_page_marks_one_of_three_saves_to_its_own_address_and_cannot_mark_done(tmp_path):
+def test_the_second_looks_page_marks_each_word_one_of_three_saves_to_its_own_address_and_cannot_mark_done(tmp_path):
     out = _player(tmp_path, "second", [(995, 1800)], n_items=2, second=True)
-    url = "/act/5_2026-11-27_73/second/marks"
-    assert out["labels"] == ["1. 对", "2. 不对", "3. 看不清"] and out["done_hidden"] is True
-    assert "not a blind score" in out["howto"] and out["q"] == "请判断：这段里这个人做过「抱着宝宝」吗？"
+    assert out["rows"] == [["抱着宝宝（holding） · 读到 2 次", "1. 对", "2. 不对", "3. 看不清"],
+                           ["做杂务（chores） · 读到 1 次", "4. 对", "5. 不对", "6. 看不清"]]
+    assert out["head"] == "模型读到这个人在（约每 20 秒读一次）：" and out["title"].endswith(" · second look")
+    assert out["done_hidden"] is True and "not a blind score" in out["howto"]
     assert out["text_hidden"] is False and out["hint"] == "备注（可不填）"
-    assert out["gets"] == [url]
-    assert out["posts"] == [[url, 0, ["right"], None], [url, 0, ["wrong"], None], [url, 0, [], None], [url, 0, [], "备注"]]
-    assert "second look" in out["title"]
+    addr = "/act/5_2026-11-27_73/second/marks"
+    assert out["posts"] == [[addr, 0, ["holding:right"], None],                          # 1: the first word is right
+                            [addr, 0, ["holding:wrong"], None],                          # 2: one mark a word
+                            [addr, 0, ["holding:wrong", "chores:right"], None],          # 4: the second word, beside it
+                            [addr, 0, ["chores:right"], None],                           # 2 again: unmarked
+                            [addr, 0, ["chores:right"], "备注"]]
+    assert out["gets"] == [addr]
+    assert out["rows_of_the_next_clip"] == [["其它（other） · 读到 1 次", "1. 对", "2. 不对", "3. 看不清"]]   # redrawn for each clip
+    assert out["next_post"] == [addr, 1, ["other:cant_tell"], None]
 
 
 @needs_node
