@@ -1049,35 +1049,44 @@ def test_what_the_second_look_says_about_a_clip_and_which_clips_come_first():
     assert set(d["second"]) == {"title", "intro"}  # the saved marks are read from the second look's own address
     assert "not a blind score" in d["second"]["intro"] and "differed come first" in d["second"]["intro"]
     by = {it["i"]: it["second"] for it in d["items"]}
-    assert by[3]["q"] == "系统说这个人在：安抚（soothing）。这段里这个人做过这件事吗？"
-    assert by[3]["lines"] == ["这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
-                              "摄像头约每 20 秒读一次，各读到：其它（other）×3 · 安抚（soothing）×1",
-                              "盲评时选的：清洁护理（和这个名字不一致）"]
-    assert by[0]["lines"] == ["这个名字有读数支持。", "摄像头约每 20 秒读一次，各读到：抱着宝宝（holding）×3",
-                              "盲评时选的：抱着宝宝（和这个名字一致）"]
-    assert by[7]["q"] == "系统说这个人只是在宝宝身边，没有动手照护。是这样吗？"
-    assert by[7]["lines"] == ["摄像头约每 20 秒读一次，各读到：做杂务（chores）×1", "盲评时选的：只是在宝宝身边（和这个名字一致）"]
-    assert by[9]["lines"] == ["这段没有存下可用的读数。", "盲评时选的：抱着宝宝（和这个名字一致）"]  # nothing is claimed about the name
-    assert by[10]["lines"][-1] == "盲评时选的：看不清" and by[11]["lines"][-1] == "盲评时没有作答"
-    assert by[12]["q"] == "系统说：做杂务（chores）。对吗？"   # a name the check does not score: shown as the record holds it
-    assert by[2]["lines"][-1] == "盲评时选的：换尿布 + 清洁护理（和这个名字一致）"
+    # in the order it happened: what the camera read, what name the record made of that and why, the blind answer; the
+    # question asks for a judgement and never says "the system says" of a name the record derived (owner 2026-12-31: a
+    # nearby clip read "no hands-on care" over "chores x1" and "so what did the model say?")
+    assert by[3]["q"] == "请判断：这段里这个人做过「安抚」吗？"
+    assert by[3]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：其它（other）×3 · 安抚（soothing）×1",
+                              "② 记录给这段起的名字：安抚（soothing），取自上面读到的、碰着宝宝的动作。这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
+                              "③ 盲评时选的：清洁护理（和这个名字不一致）"]
+    assert by[0]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：抱着宝宝（holding）×3", "② 记录给这段起的名字：抱着宝宝（holding），取自上面读到的、碰着宝宝的动作。这个名字有读数支持。",
+                              "③ 盲评时选的：抱着宝宝（和这个名字一致）"]
+    assert by[7]["q"] == "请判断：这个人是不是在宝宝身边、但没有动手照护？"
+    assert by[7]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×1",
+                              "② 记录给这段起的名字：只是在宝宝身边。原因：摄像头判断这个人在宝宝身边，但没有读到碰着宝宝的动作（抱、喂、换尿布等）。",
+                              "③ 盲评时选的：只是在宝宝身边（和这个名字一致）"]
+    assert by[9]["lines"] == ["① 这段没有存下摄像头读到的动作。", "② 记录给这段起的名字：抱着宝宝（holding）。",   # nothing is claimed about the name
+                              "③ 盲评时选的：抱着宝宝（和这个名字一致）"]
+    assert by[10]["lines"][-1] == "③ 盲评时选的：看不清" and by[11]["lines"][-1] == "③ 盲评时没有作答"
+    assert by[12]["q"] == "请判断：记录的名字「做杂务（chores）」对吗？"   # a name the check does not score: as the record holds it
+    assert by[12]["lines"][1] == "② 记录给这段起的名字：做杂务（chores）。"
+    assert by[2]["lines"][-1] == "③ 盲评时选的：换尿布 + 清洁护理（和这个名字一致）"
+    assert not any("系统说" in x for v in by.values() for x in [v["q"], *v["lines"]])
     other = act.second_data(UNIT, fz | {"items": [fz["items"][1] | {"parts": []}]},
                             {"answers": {"1": ["other"]}, "texts": {"1": "在拍照"}})
-    assert other["items"][0]["second"]["lines"][-1] == "盲评时选的：其它：在拍照（和这个名字不一致）"
+    assert other["items"][0]["second"]["lines"][-1] == "③ 盲评时选的：其它：在拍照（和这个名字不一致）"
     # the question asks what the blind pass asked: whether one of the answers that agree with the name happened. So a name
     # the page has one button for with another (穿衣 / 擦干, 洗澡 / 水中扶抱) is asked about as that button, and in a unit
     # drawn while feeding and burping were one activity, feeding is asked about as either
     clips = [_ita(0, "73", "feeding", {"feeding": 1}), _ita(1, "73", "dressing", {"dressing": 2}),
              _ita(2, "73", "bathing", {"bathing": 2}), _ita(3, "73", "holding", {"chores": 2})]
     clips = [c | {"parts": []} for c in clips]
-    ask = "。这段里这个人做过这件事吗？"
-    for old, feeding in ((True, "喂奶 或 拍嗝（feeding）"), (False, "喂奶（feeding）")):
+    for old, feeding in ((True, "喂奶 或 拍嗝"), (False, "喂奶")):
         d = act.second_data(UNIT, _unit("73", clips, {"feeding": 1}, old=old), {"answers": {"0": ["burping"]}})
         q = {it["i"]: it["second"] for it in d["items"]}
-        assert q[0]["q"] == "系统说这个人在：" + feeding + ask
-        assert q[0]["lines"][-1] == "盲评时选的：拍嗝" + ("（和这个名字一致）" if old else "（和这个名字不一致）")
-        assert q[1]["q"] == "系统说这个人在：穿衣 / 擦干（dressing）" + ask and q[2]["q"] == "系统说这个人在：洗澡 / 水中扶抱（bathing）" + ask
-        assert q[3]["lines"][:2] == ["从存下的读数判断不了这个名字。", "摄像头约每 20 秒读一次，各读到：做杂务（chores）×2"]
+        assert q[0]["q"] == "请判断：这段里这个人做过「" + feeding + "」吗？"
+        assert q[0]["lines"][-1] == "③ 盲评时选的：拍嗝" + ("（和这个名字一致）" if old else "（和这个名字不一致）")
+        assert q[1]["q"] == "请判断：这段里这个人做过「穿衣 / 擦干」吗？" and q[2]["q"] == "请判断：这段里这个人做过「洗澡 / 水中扶抱」吗？"
+        assert q[1]["lines"][1].startswith("② 记录给这段起的名字：穿衣（dressing），")   # the record's own word stays in sight
+        assert q[3]["lines"][:2] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×2",
+                                     "② 记录给这段起的名字：抱着宝宝（holding）。上面读到的动作里没有它，从存下的读数判断不了这个名字。"]
 
 
 # ------------------------------------------------------------------------------------ server --
@@ -1514,11 +1523,12 @@ def test_the_second_look_shows_what_the_system_said_and_still_no_link_no_person_
                                          "items", "second"}
     assert [it["i"] for it in data["items"]] == [kinds["bathing"], kinds["holding"], kinds["supporting_in_water"]]
     by = {it["i"]: it["second"] for it in data["items"]}
-    assert by[kinds["bathing"]]["q"] == "系统说这个人在：洗澡 / 水中扶抱（bathing）。这段里这个人做过这件事吗？"
-    assert by[kinds["bathing"]]["lines"][-1] == "盲评时选的：安抚（和这个名字不一致）"
-    assert by[kinds["holding"]]["lines"] == ["这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
-                                             "摄像头约每 20 秒读一次，各读到：做杂务（chores）×1 · 抱着宝宝（holding）×1",
-                                             "盲评时选的：看不清"]
+    assert by[kinds["bathing"]]["q"] == "请判断：这段里这个人做过「洗澡 / 水中扶抱」吗？"
+    assert by[kinds["bathing"]]["lines"][-1] == "③ 盲评时选的：安抚（和这个名字不一致）"
+    assert by[kinds["holding"]]["lines"] == ["① 摄像头读到的动作（约每 20 秒读一次）：做杂务（chores）×1 · 抱着宝宝（holding）×1",
+                                             "② 记录给这段起的名字：抱着宝宝（holding），取自上面读到的、碰着宝宝的动作。这个名字不确定：只有 1 次读到，其余的读数说的是别的。",
+                                             "③ 盲评时选的：看不清"]
+    assert page.index('id="secondlines"') < page.index('id="secondq"') < page.index('id="choices"')  # read, then judge
     for it in data["items"]:
         assert set(it) == {"i", "parts", "second"} and set(it["second"]) == {"q", "lines"}
         assert it["parts"][0]["video"] == f"/act/{UNIT}/video/{it['i']}/0"
@@ -2084,14 +2094,14 @@ PLAYER_NODE = shutil.which("node")
 HARNESS = Path(__file__).with_name("player_harness.js")
 
 
-def _player(tmp_path, scenario, parts, n_items=1, second=False):
+def _player(tmp_path, scenario, parts, n_items=1, second=False, done=False):
     """Run the page's own script against the fake video of ``player_harness.js``; -> its JSON answer. ``second``: the
     second look's page of the same clips."""
     fz = {"day": DAY, "items": [{"i": i, "kind": "holding", "expected": "holding", "parts": [
         {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
         for j, (a, b) in enumerate(parts)]} for i in range(n_items)]}
     data = act.second_data("5_2026-11-27_73", fz, {"answers": {}, "texts": {}}) if second \
-        else act.page_data("5_2026-11-27_73", fz)
+        else act.page_data("5_2026-11-27_73", fz, done)
     page = act.night_html(data)
     script = tmp_path / "player.js"
     script.write_text(page.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
@@ -2184,7 +2194,7 @@ def test_the_second_looks_page_marks_one_of_three_saves_to_its_own_address_and_c
     out = _player(tmp_path, "second", [(995, 1800)], n_items=2, second=True)
     url = "/act/5_2026-11-27_73/second/marks"
     assert out["labels"] == ["1. 对", "2. 不对", "3. 看不清"] and out["done_hidden"] is True
-    assert "not a blind score" in out["howto"] and out["q"] == "系统说这个人在：抱着宝宝（holding）。这段里这个人做过这件事吗？"
+    assert "not a blind score" in out["howto"] and out["q"] == "请判断：这段里这个人做过「抱着宝宝」吗？"
     assert out["text_hidden"] is False and out["hint"] == "备注（可不填）"
     assert out["gets"] == [url]
     assert out["posts"] == [[url, 0, ["right"], None], [url, 0, ["wrong"], None], [url, 0, [], None], [url, 0, [], "备注"]]
@@ -2214,3 +2224,18 @@ def test_a_reply_that_comes_while_the_reviewer_types_does_not_overwrite_the_box(
 def test_words_typed_while_the_unit_is_being_marked_done_are_refused_in_sight_not_dropped_unseen(tmp_path):
     out = _player(tmp_path, "closing", [(995, 1800)])
     assert "Marking this unit done" in out["status"] and out["box"] == "" and out["texts_sent"] == 0
+
+
+def test_a_finished_units_own_page_links_its_results_and_second_look_and_an_open_units_page_does_not():
+    fz = {"day": DAY, "items": [{"i": 0, "kind": "holding", "expected": "holding", "parts": []}]}
+    done, still = act.page_data(UNIT, fz, True), act.page_data(UNIT, fz, False)
+    assert done["links"] == [["results", f"/act/{UNIT}/results"], ["second look", f"/act/{UNIT}/second"]]
+    assert "links" not in still and "second look" not in act.night_html(still).lower() and "/results" not in act.night_html(still)
+    assert "links" not in act.second_data(UNIT, fz, {"answers": {}, "texts": {}})
+
+
+@needs_node
+def test_the_done_note_of_a_finished_unit_carries_its_links(tmp_path):
+    out = _player(tmp_path, "done_links", [(995, 1800)], done=True)
+    assert out["links"] == [["results", "/act/5_2026-11-27_73/results"], ["second look", "/act/5_2026-11-27_73/second"]]
+    assert _player(tmp_path, "done_links", [(995, 1800)])["links"] == []

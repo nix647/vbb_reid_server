@@ -26,7 +26,7 @@ function make() {
   const ctx = { strokeStyle: "", lineWidth: 0, clearRect() { drawn.length = 0; }, strokeRect(x) { drawn.push([this.strokeStyle, Math.round(x)]); } };
   c.getContext = () => ctx;
   const g = {
-    document: { getElementById: mk, createElement: () => mk("_" + Math.random()), querySelectorAll: () => [], activeElement: null,
+    document: { getElementById: mk, createElement: () => mk("_" + Math.random()), createTextNode: t => ({ textContent: t }), querySelectorAll: () => [], activeElement: null,
       addEventListener(n, f) { docListeners[n] = f; } },
     requestAnimationFrame: f => raf.push(f), localStorage: { getItem: () => "", setItem() {} },
     confirm: m => { confirms.push(m); return true; },
@@ -153,6 +153,8 @@ const text = el => (el && el.textContent) || "";
     els.done.onclick(); await settle(); await settle();
     out.confirms = confirms;
     out.posts = answered().map(f => [f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+  } else if (scenario === "done_links") {           // a finished unit's note links onward; an open unit's has nothing
+    out.links = ((els.donenote || {}).children || []).filter(c => c.href).map(c => [c.textContent, c.href]);
   } else if (scenario === "text_fail") {            // words whose save failed: kept, in sight, and sent with the next save
     const answered = () => posts().filter(f => f.body && "answer" in f.body);
     key("y"); await settle();

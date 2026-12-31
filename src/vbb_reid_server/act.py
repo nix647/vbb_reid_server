@@ -1207,7 +1207,7 @@ def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None
     """What the reviewer's browser receives: for each clip its parts (a clip over a recording's end goes on in the next one), each
     with its address on this server, start and end, red boxes, blue entries (``ActStore.blue``) and frame size; and the choices.
     Never a link to the picture site, the system's name for the activity, the person, the actions, whether the clip was cut, or
-    the expected answer."""
+    the expected answer. A finished unit's page also gets ``links``: where to go on (its results, its second look)."""
     items = [{"i": it["i"], "parts": [
         {"video": f"/act/{night}/video/{it['i']}/{j}", "clip_from": p["clip_from"], "clip_to": p["clip_to"], "boxes": p["boxes"],
          "blue": _blue_entries(blue, it["i"], j), "frame_w": p.get("frame_w"), "frame_h": p.get("frame_h"),
@@ -1217,7 +1217,8 @@ def page_data(night: str, fz: dict, done: bool = False, blue: dict | None = None
     return {"night": night, "day": fz["day"], "n": len(items), "done": bool(done), "has_blue": has_blue,
             "options": options_data(), "single": list(NOT_SCORED), "list": ANSWER_LIST,
             "text": {"answer": TEXT_ANSWER, "label": dict(KIND_OPTIONS)[TEXT_ANSWER], "hint": "其它：这个人在做什么？（可不填）"},
-            "items": items}
+            "items": items} | ({"links": [["results", f"/act/{night}/results"], ["second look", f"/act/{night}/second"]]}
+                               if done else {})
 
 
 def _word(w) -> str:
@@ -1225,19 +1226,25 @@ def _word(w) -> str:
     return f"{WORD_LABELS[w]}（{w}）" if w in WORD_LABELS else str(w)
 
 
-_SECOND_INTRO = ("Second look: this unit is done, so what was recorded for each clip is shown. Read the question under the "
-                 "video and mark 对, 不对 or 看不清; a note is optional. The clips where the blind answer differed come first. "
+_SECOND_INTRO = ("Second look: this unit is done, so what was recorded for each clip is shown. Under the video: ① the action "
+                 "words the camera read, ② the name the record gave the clip from them and why, ③ your blind answer, then the "
+                 "question. Mark 对, 不对 or 看不清; a note is optional. The clips where the blind answer differed come first. "
                  "These marks are saved apart from the blind answers and are not a blind score. Keys: 1 2 3 mark, ← → move, "
                  "space replays.")
 _BLIND_WORDS = {"agrees": "（和这个名字一致）", "differs": "（和这个名字不一致）", "unscored": ""}
 _SUPPORT_WORDS = {"holds": "这个名字有读数支持。", "unsure": "这个名字不确定：只有 1 次读到，其余的读数说的是别的。"}
+_NAMED = "② 记录给这段起的名字："
 
 
 def second_data(night: str, fz: dict, mk: dict, blue: dict | None = None) -> dict:
     """What the browser receives for a finished unit's second look: ``page_data`` (the same footage route and boxes, still
     no link to the picture site and nothing about who the person is), the three marks in place of the answers, and for each
-    clip a question naming what the system said plus the lines that explain it: how far the readings back the name
-    (``name_support``), the words the readings gave, and what the blind answer was. The question asks what the blind pass
+    clip the lines that say, in the order it happened, ① the action words the camera's readings gave, ② the name the
+    record made of them and why (a hands-on name is taken from the readings, with how far they back it, ``name_support``;
+    "nearby" is the name of a stay in which the camera placed the person by a baby and read no action that touches the
+    baby: vbb_nursery ``PersonActivity``), ③ the blind answer; and then a question. The two layers are kept apart on
+    purpose: a reading's word is the model's, the name is the record's, and "the system says" over both read as a
+    contradiction (owner 2026-12-31, a nearby clip with "chores ×1"). The question asks what the blind pass
     scored: whether one of the answers that agree with the name in this unit (``AGREES``, through ``frozen_group``)
     happened, with the system's own word beside them; so dressing is asked about as 穿衣 / 擦干, and feeding in a unit
     drawn while feeding and burping were one activity as 喂奶 或 拍嗝. The clips where the blind answer
@@ -1250,30 +1257,30 @@ def second_data(night: str, fz: dict, mk: dict, blue: dict | None = None) -> dic
         i, kind, exp = it["i"], it.get("kind"), frozen_group(fz, it)
         state = blind_state(fz, it, answers)
         rank[i] = ("differs", "unscored", "agrees").index(state)
-        if kind == "nearby":
-            q = "系统说这个人只是在宝宝身边，没有动手照护。是这样吗？"
-        elif exp is not None:
-            q = f"系统说这个人在：{' 或 '.join(labels[a] for a in AGREES[exp])}（{kind}）。这段里这个人做过这件事吗？"
-        else:
-            q = f"系统说：{_word(kind)}。对吗？"
         counts = it["activity"].get("actions") if isinstance(it.get("activity"), dict) else None
         seen = sorted(((w, n) for w, n in counts.items() if isinstance(w, str) and type(n) is int and n > 0),
                       key=lambda x: (-x[1], x[0])) if isinstance(counts, dict) else []
-        lines = []
-        if exp is not None:
+        lines = ["① 摄像头读到的动作（约每 20 秒读一次）：" + " · ".join(f"{_word(w)}×{n}" for w, n in seen) if seen
+                 else "① 这段没有存下摄像头读到的动作。"]
+        if kind == "nearby":
+            q = "请判断：这个人是不是在宝宝身边、但没有动手照护？"
+            lines.append(_NAMED + "只是在宝宝身边。原因：摄像头判断这个人在宝宝身边，但没有读到碰着宝宝的动作（抱、喂、换尿布等）。")
+        elif exp is not None:
+            q = f"请判断：这段里这个人做过「{' 或 '.join(labels[a] for a in AGREES[exp])}」吗？"
             support = name_support(it, fz)
             if support in _SUPPORT_WORDS:
-                lines.append(_SUPPORT_WORDS[support])
-            elif support == "unknown":  # say only what is known: no readings were kept, or they do not settle the name
-                lines.append("从存下的读数判断不了这个名字。" if seen else "这段没有存下可用的读数。")
-        if seen:
-            lines.append("摄像头约每 20 秒读一次，各读到：" + " · ".join(f"{_word(w)}×{n}" for w, n in seen))
+                lines.append(_NAMED + _word(kind) + "，取自上面读到的、碰着宝宝的动作。" + _SUPPORT_WORDS[support])
+            else:  # say only what is known: no readings were kept, or they do not settle the name
+                lines.append(_NAMED + _word(kind) + ("。上面读到的动作里没有它，从存下的读数判断不了这个名字。" if seen else "。"))
+        else:
+            q = f"请判断：记录的名字「{_word(kind)}」对吗？"
+            lines.append(_NAMED + _word(kind) + "。")
         said = ticks(answers.get(str(i)))
         if said is None:
-            lines.append("盲评时没有作答")
+            lines.append("③ 盲评时没有作答")
         else:
             words = [labels[k] + (f"：{texts[str(i)]}" if k == TEXT_ANSWER and texts.get(str(i)) else "") for k in said]
-            lines.append("盲评时选的：" + " + ".join(words) + _BLIND_WORDS[state])
+            lines.append("③ 盲评时选的：" + " + ".join(words) + _BLIND_WORDS[state])
         info[i] = {"q": q, "lines": lines}
     d["items"] = [it | {"second": info[it["i"]]} for it in sorted(d["items"], key=lambda x: (rank[x["i"]], x["i"]))]
     d["options"] = [[k, label, SECOND_KEYS[k]] for k, label in SECOND_MARKS]
@@ -1464,8 +1471,8 @@ If the box is empty, loses the person or jumps to someone else, use the answer a
 <span id="rates"></span></div>
 <p class="bad" id="vnote" hidden></p>
 <p class="muted" id="nobox" hidden>No box is available for this clip. If you cannot tell who it is, answer "看不清".</p>
-<p id="secondq" hidden style="font-size:16px;font-weight:600;margin:10px 0 4px"></p>
-<p id="secondlines" class="muted" hidden style="white-space:pre-line;margin:0 0 6px"></p>
+<p id="secondlines" class="muted" hidden style="white-space:pre-line;margin:10px 0 4px"></p>
+<p id="secondq" hidden style="font-size:16px;font-weight:600;margin:0 0 6px"></p>
 <div class="choices" id="choices"></div>
 <input id="text" maxlength=""" + str(TEXT_MAX) + """ hidden style="width:100%;max-width:44em;padding:6px 8px;font-size:15px">
 <div class="bar"><button id="prev">← Back</button><button id="next">Next →</button><button id="done">Mark done</button></div>
@@ -1613,6 +1620,9 @@ fetch(MARKS).then(r => r.json()).then(m => { answers = m.answers || {}; texts = 
   })
   .catch(() => status("Could not load saved answers; reload the page", true));
 if (D.done) { $("choices").hidden = true; $("done").hidden = true; $("donenote").hidden = false; }
+// where a finished unit goes on from here; the words and addresses come with the data, so an open unit's page holds none
+(D.links || []).forEach(l => { const a = document.createElement("a"); a.textContent = l[0]; a.href = l[1];
+  $("donenote").appendChild(document.createTextNode(" · ")); $("donenote").appendChild(a); });
 if (D.second) { $("howto").textContent = D.second.intro; $("done").hidden = true; $("secondq").hidden = false; $("secondlines").hidden = false; }
 if (D.n) { load(); tick(); } else { $("choices").textContent = "Nothing was drawn for this unit."; }
 </script></main></body></html>"""
