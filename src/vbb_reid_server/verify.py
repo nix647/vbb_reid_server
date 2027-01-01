@@ -974,7 +974,7 @@ def make_handler(store: Store, bind: str = LOOPBACK):
                     and (self.headers.get("Content-Type") or "").startswith("application/json")):
                 return self._send(403, b"refused", "text/plain")
             if parts[:1] == ["act"] and (len(parts) == 3 and parts[2] == "marks"  # one answer, or the night done (act.py)
-                                         or len(parts) == 4 and parts[2:] == ["second", "marks"]):  # or a second-look mark
+                                         or len(parts) == 4 and parts[2:] in (["second", "marks"], ["check", "marks"])):  # or a second-look or check-page mark
                 from .act import handle_post
                 return handle_post(self, store.act, parts)
             if parts == ["follow", "marks"]:  # one answer, or the gap list done (follow_check.py)

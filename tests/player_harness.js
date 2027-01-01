@@ -10,6 +10,7 @@ const scenario = process.argv[3];
 function make() {
   const els = {}, listeners = {}, raf = [], fetched = [], drawn = [], docListeners = {}, held = [], hold = { on: false },
     saved = { answers: {}, texts: {} }, fail = { next: 0 }, confirms = [];
+  if (scenario === "check_done") { saved.answers = { "0": ["holding:right", "~0"] }; saved.texts = { "0": "made-up note" }; }   // what was saved before it was done
   const mk = id => els[id] || (els[id] = { id, textContent: "", className: "", hidden: false, value: "", tagName: "DIV", dataset: {},
     children: [], style: {}, classList: { toggle() {} }, appendChild(c) { this.children.push(c); }, replaceChildren() { this.children.length = 0; }, onclick: null, onchange: null,
     blur() {}, disabled: false });
@@ -203,6 +204,84 @@ const text = el => (el && el.textContent) || "";
     out.rows_of_the_next_clip = rows();
     key("3"); await settle();
     out.next_post = posts().slice(-1).map(f => [f.url, f.body.i, f.body.answer, "text" in f.body ? f.body.text : null])[0];
+  } else if (scenario === "check") {                // the check page: the model's words in rows, then what the reviewer adds
+    out.choices = els.choices.children.map(r => r.children.length ? r.children.map(c => c.textContent) : r.textContent);
+    out.boxline = els.boxline.children.map(c => c.textContent); out.boxline_hidden = els.boxline.hidden;
+    out.done_hidden = els.done.hidden; out.howto = text(els.howto); out.head = text(els.secondq); out.title = text(els.title);
+    out.text_hidden = els.text.hidden; out.hint = els.text.placeholder;
+    for (const k of ["1", "h", "q", "2", "z", "q"]) { key(k); await settle(); }
+    els.text.value = "剪指甲"; els.text.onchange(); await settle();
+    out.posts = posts().map(f => [f.url, f.body.i, f.body.answer, "text" in f.body ? f.body.text : null]);
+    out.gets = fetched.filter(f => f.method === "GET").map(f => f.url);
+    els.done.onclick(); await settle(); await settle();
+    out.confirms = confirms;
+    const last = posts()[posts().length - 1]; out.done_post = [last.url, last.body];
+  } else if (scenario === "check_done") {           // a done check unit: its marks and its note still show, and nothing changes them
+    out.text = [els.text.hidden, els.text.readOnly, els.text.value];
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata"); v._t = 1001; v.paused = true; api.tick();
+    out.prox = [els.prox.hidden, text(els.proxd), els.prox.className];
+    for (const k of ["1", "q", "z", "x"]) { key(k); await settle(); }
+    els.proxx.onclick(); v.onclick({ offsetX: 60, offsetY: 150 }); await settle();
+    out.posts = posts().length; out.done_hidden = els.done.hidden;
+    key("ArrowRight");
+    out.text_on_a_clip_without_a_note = [els.text.hidden, els.text.value];
+  } else if (scenario === "prox") {                 // 距离 on the box: the reading in force, and the three ways to mark it wrong
+    out.label = text(els.proxx);
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
+    const look = t => { v._t = t; v.paused = true; api.tick(); return [els.prox.hidden, text(els.proxd)]; };
+    const where = () => ({ left: els.prox.style.left, top: els.prox.style.top, minWidth: els.prox.style.minWidth });
+    out.at = {}; for (const t of [996, 1001, 1019, 1021, 1041]) out.at[t] = look(t);
+    look(1001); out.on_the_box = where();
+    look(1021); out.off_the_box = where();
+    els.proxx.onclick(); await settle();            // the button, on the second reading
+    look(1021); out.class_when_marked = els.prox.className;
+    look(1001); key("x"); await settle();           // the key, on the first reading
+    v.onclick({ offsetX: 60, offsetY: 150 }); await settle();   // a click inside the red box: the first reading's mark is taken back
+    let n = posts().length;
+    v.onclick({ offsetX: 10, offsetY: 10 }); await settle();
+    out.a_click_beside_the_box = posts().length - n;
+    look(1041); key("x"); els.proxx.onclick(); await settle();
+    out.where_no_reading_is = posts().length - n;
+    look(1021); els.proxx.onclick(); await settle();
+    look(1021); out.class_after = els.prox.className;
+    out.posts = posts().map(f => [f.body.i, f.body.answer]);
+    key("ArrowRight"); v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
+    n = posts().length;
+    const next = look(1001); key("x"); await settle();
+    out.on_the_next_clip = [next[0], posts().length - n];
+  } else if (scenario === "timebar") {              // the clip's length, where it is, what was seen; a click or a drag moves it
+    const bar = () => [text(els.tnow), els.now.style.left];
+    out.at_load = text(els.tnow);
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
+    for (let t = 100; t <= 110; t += 0.5) { v._t = t; api.tick(); }
+    out.after_ten_seconds = [...bar(), text(els.tseen)]; out.shaded = els.track.style.background;
+    els.track.getBoundingClientRect = () => ({ left: 0, width: 200 });
+    v.paused = true;                                // paused, the bar dragged along the first part and left there: nothing of it was seen
+    els.track.onpointerdown({ clientX: 24, pointerId: 1 }); api.tick();
+    for (const x of [40, 50, 60]) { els.track.onpointermove({ clientX: x }); api.tick(); }
+    els.track.onpointerup(); api.tick(); api.tick();
+    out.seen_after_a_paused_drag = text(els.tseen);
+    els.replay.onclick(); v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata"); api.tick();   // playing again, from the start
+    els.track.onpointerdown({ clientX: 50, pointerId: 1 }); api.tick();
+    out.moved_in_the_part = [v._t, ...bar()];
+    els.track.onpointerup(); els.track.onpointermove({ clientX: 180 });
+    out.moved_without_pressing = v._t;
+    els.track.onpointerdown({ clientX: 50, pointerId: 1 }); els.track.onpointermove({ clientX: 60 }); api.tick();
+    out.dragged = v._t;
+    els.track.onpointermove({ clientX: 140 });      // on into the second part: its file loads, then the clip goes on from there
+    out.into_the_next_part = v.src;
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata"); api.tick();
+    out.starts_there_at = v._t; out.then = text(els.tnow);
+    els.track.onpointerup(); els.track.onpointermove({ clientX: 10 });
+    out.after_release = v._t;
+    out.seen_while_dragged = text(els.tseen);
+    api.tick();                                     // released and playing: the second now on screen is seen
+    out.seen_after = text(els.tseen);
+    els.replay.onclick(); v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");   // the first part again
+    els.track.onpointerdown({ clientX: 140, pointerId: 1 }); els.track.onpointerup();   // moved into the second part: its file is loading
+    els.replay.onclick();                           // a replay pressed before it has loaded
+    v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
+    out.replay_starts_at = [v._t, v.src.endsWith("/video/0/0")];
   } else if (scenario === "switch") {               // control: a normal two-part clip
     v.readyState = 1; v.duration = 1800; v.fire("loadedmetadata");
     out.start = v._t;

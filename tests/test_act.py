@@ -972,7 +972,7 @@ def test_the_three_lines_head_a_units_results_and_the_list_and_count_finished_un
 # ------------------------------------------------------------- 拍照 and 其它 (#105, owner 2026-12-23) --
 def test_photo_and_other_are_answers_the_system_has_no_name_for_counted_only_where_they_were_buttons():
     labels = dict(act.KIND_OPTIONS)  # owner 2026-12-17: "taking a photo of the baby, there was no such option"
-    assert (labels["photo"], labels["other"]) == ("拍照", "其它") and act.ANSWER_LIST == 4
+    assert (labels["photo"], labels["other"]) == ("拍照", "其它") and act._ANSWER_SINCE == {"photo": 4, "other": 4}
     assert "photo" in act.CARE_ANSWERS and "other" not in act.CARE_ANSWERS and "photo" not in act.NOT_SCORED
     unsure = [_ita(i, "73", "soothing", {"other": 2, "soothing": 1}) for i in range(3)]
     s = act.tally(_unit("73", unsure, {"soothing": 3}), {"answers": {"0": ["other"], "1": ["photo"], "2": ["other", "play"]}})
@@ -1181,8 +1181,9 @@ def _data(page):
     return json.loads(page.split("const D = ", 1)[1].split(";\n", 1)[0])
 
 
-def test_an_open_unit_serves_nothing_the_system_said(served):
+def test_an_open_unit_answered_blind_serves_nothing_the_system_said(served):
     base, root, _, fz = served
+    assert _answer(base, 1, ["holding"])[0] == 200   # answered blind: the unit keeps its blind page
     secrets = [*SECRET_KINDS, "actor", "person-", "secret", "m|p", "settled", '"kind"', '"expected"', '"activity"',
                '"actions"', '"away"', '"tracks"', '"prov"', "activity_id", "room_id", "windows", "truncated", "\"camera\"",
                IMAGE_PREFIX, "upvbbv", "evidence/", ".mp4"]  # and no link to the picture site: clips come through the unit's own route
@@ -1232,6 +1233,7 @@ def test_what_a_multi_part_clip_serves(served_parts):
 
 def test_the_page_offers_every_option_and_each_clip(served):
     base, root, _, fz = served
+    assert _answer(base, 1, ["holding"])[0] == 200   # answered blind: the unit keeps its blind page
     page = _req(f"{base}/act/{UNIT}")[1].decode()
     data = _data(page)
     assert [o[0] for o in data["options"]] == [k for k, _ in act.KIND_OPTIONS]
@@ -1601,6 +1603,7 @@ def test_results_and_the_list_show_the_second_look_beside_the_blind_score_and_it
 
 def test_the_review_page_asks_for_every_answer_that_fits_but_not_how_they_are_scored(served):
     base, *_ = served
+    assert _answer(base, 1, ["holding"])[0] == 200   # answered blind: the unit keeps its blind page
     page = html.unescape(_req(f"{base}/act/{UNIT}")[1].decode())
     assert "Tick every answer that fits" in page
     words = page.lower().replace("system-ui", "")  # the font's name
@@ -2019,6 +2022,17 @@ def test_an_unreadable_unit_with_answers_is_never_redrawn(tmp_path):
     assert any("unreadable" in line and "answers" in line for line in log)
 
 
+def test_an_unreadable_unit_the_check_page_has_marks_for_is_never_redrawn(tmp_path):
+    """Until it is marked done a unit checked on the check page has no act_marks.json: its marks are in act_check.json, and
+    they refer to the unit's clips, words and readings by number just as blind answers do."""
+    u = _unreadable(tmp_path)
+    (u / act.CHECK_FILE).write_text(json.dumps({"marks": {"0": {"holding": "right"}}, "reviewer": ""}))
+    log = Log()
+    paths, client, _ = build(tmp_path, two_starts(), held_media(), today=SOON, now=T0, log=log)
+    assert paths == [] and (u / "frozen.json").read_text() == "" and (u / act.CHECK_FILE).exists()
+    assert any("unreadable" in line and "left as it is" in line for line in log)
+
+
 # ---------------------------------------------------------------------- I4: one board's failure --
 def test_a_cut_download_of_one_boards_tracks_does_not_stop_the_others(tmp_path):
     acts = two_starts("73") + two_starts("74")
@@ -2075,22 +2089,311 @@ def test_a_pooled_cell_shows_all_the_volume_pulled_and_the_volume_that_weighs(tm
     assert "<td>100</td><td>10</td>" in page
 
 
+# ------------------------------------------------------------ the check page (#115, owner 2027-01-01) --
+# owner 2027-01-01: "The purpose of this review page is to judge the correctness of the model, right? ... show what the
+# model read, the reviewer judge its correctness, just like the second look page. Add the 'how close the person was to the
+# baby' reading; after that (below), allow the reviewer to add more activity labels and comments; add a scrub line on the
+# clip". And for the closeness: "Just a closeness number, and 1 small button": 距离:1 on the left, 错 on the right.
+READINGS = [[1000, "holding", 1], [1020, "soothing", 2], [1040, "holding", None]]
+
+
+@pytest.fixture
+def served_check(tmp_path):
+    """A unit nobody answered blind: one clip whose stay kept its readings (two words, three 距离 readings, the last
+    without a level), one from before the readings were kept."""
+    acts = [activity(1, kind="bathing", start=1000, last=1100, tracks=((12, 1001.0),), actions={"holding": 2, "soothing": 1},
+                     readings=READINGS),
+            activity(2, kind="nearby", start=2000, last=2100, tracks=((13, 2001.0),), actions={"chores": 1})]
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1010.0), frame(2010.0, ids=(13,))], start=900.0)}
+    httpd, args = _serve(tmp_path, acts, media, files)
+    yield args
+    httpd.shutdown()
+
+
+def _check(base, i=None, answer=None, unit=UNIT, **more):
+    """A clip's check answer as the page sends it: the clip's whole set of tokens."""
+    body = ({"i": i, "answer": [] if answer is None else answer} if i is not None else {}) | more
+    return _req(f"{base}/act/{unit}/check/marks", json.dumps(body).encode(), REVIEW, "POST")
+
+
+def test_the_draw_keeps_where_each_closeness_reading_falls_in_the_footage(tmp_path):
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    files = {turl("73", "S"): tracks_file([frame(1010.0)], start=900.0)}
+    odd = [[990, "holding", 1], [1000, "holding", 1], [1040, "chores", None], [1020, "soothing", 2], [1060, "x", 7],
+           [1080, "x", True], [1105, "holding", 3], [1106, "holding", 3], "junk", [None, "x", 1], [1090, "x"]]
+    fz, it = one(tmp_path, activity(1, readings=odd), media, files)
+    # in time order, from 5 s before the start to 5 s after the last second; a level that is not 1..5 is kept without one
+    assert it["parts"][0]["prox"] == [[100.0, 1], [120.0, 2], [140.0, None], [160.0, None], [180.0, None], [205.0, 3]]
+    assert it["activity"]["readings"] == odd                      # the stay as it was pulled stays in the draw
+    assert act.prox_readings(it) == [(0, 0, 100.0, 1), (1, 0, 120.0, 2), (2, 0, 140.0, None), (3, 0, 160.0, None),
+                                     (4, 0, 180.0, None), (5, 0, 205.0, 3)]
+
+
+def test_a_stay_pulled_without_readings_freezes_no_closeness(tmp_path):
+    media = [footage("73", "S", 900, 5000), tracks_row("73", "S")]
+    fz, it = one(tmp_path, activity(1), media, {turl("73", "S"): tracks_file([frame(1010.0)], start=900.0)})
+    assert "prox" not in it["parts"][0] and act.prox_readings(it) == []
+    fz, it = one(tmp_path / "b", activity(1, readings="no"), media, {turl("73", "S"): tracks_file([frame(1010.0)], start=900.0)})
+    assert "prox" not in it["parts"][0]
+    fz, it = one(tmp_path / "c", activity(1, readings=[]), media, {turl("73", "S"): tracks_file([frame(1010.0)], start=900.0)})
+    assert it["parts"][0]["prox"] == []                           # readings were sent, and none fell in the clip
+
+
+def test_each_part_of_a_clip_gets_the_readings_of_its_own_recording_and_opens_with_the_one_in_force(tmp_path):
+    media = [footage("73", "r1", 900, 1500), tracks_row("73", "r1"), footage("73", "r2", 1503, 2200),
+             footage("73", "r3", 2203, 4000), tracks_row("73", "r3")]
+    files = {turl("73", "r1"): tracks_file([frame(1100.0)], start=900.0), turl("73", "r3"): tracks_file([frame(2500.0)], start=2203.0)}
+    rd = [[1000, "holding", 1], [1500, "holding", 2], [2200, "holding", 3], [2300, "holding", 4], [3010, "holding", 5]]
+    fz, it = one(tmp_path, activity(1, start=1000, last=3000, readings=rd), media, files)
+    # the moment a part stops belongs to it, not to the next one; past the clip's end nothing is kept
+    assert [p["prox"] for p in it["parts"]] == [[[100.0, 1], [600.0, 2]], [[697.0, 3]], [[97.0, 4]]]
+    d = act.check_data(UNIT, fz)
+    served = next(x for x in d["items"] if x["i"] == it["i"])
+    assert [p["prox"] for p in served["parts"]] == [[[100.0, 1, 0], [600.0, 2, 1]],
+                                                    [[0, 2, 1], [697.0, 3, 2]],      # opens with the reading still in force
+                                                    [[0, 3, 2], [97.0, 4, 3]]]
+    assert served["prox"] == [0, 1, 2, 3]
+
+
+def test_a_unit_nobody_answered_blind_shows_the_models_words_and_still_not_the_name_the_person_or_a_link(served_check):
+    base, root, _, fz = served_check
+    k = {it["kind"]: it["i"] for it in fz["items"]}
+    secrets = ["bathing", "nearby", "actor", "person-", "secret", "m|p", "settled", '"kind"', '"expected"', '"activity"',
+               '"actions"', '"away"', '"tracks"', '"prov"', '"readings"', "activity_id", "room_id", "windows", "truncated",
+               "\"camera\"", IMAGE_PREFIX, "upvbbv", "evidence/", ".mp4", "系统说", "请判断", "只是在宝宝身边"]
+    secrets += [it["activity"]["person_id"] for it in fz["items"]] + [it["activity"]["actor_key"] for it in fz["items"]]
+    seen = []
+    for method, path, body in (("GET", f"/act/{UNIT}", None), ("GET", f"/act/{UNIT}/check/marks", None),
+                               ("POST", f"/act/{UNIT}/check/marks", json.dumps({"i": k["bathing"], "answer": ["holding:right"]}).encode()),
+                               ("GET", f"/act/{UNIT}/check/marks", None), ("GET", f"/act/{UNIT}/results", None)):
+        code, data, headers = _req(base + path, body, REVIEW if body else None, method)
+        seen.append((path, data.decode("utf-8", "replace") + json.dumps(headers)))
+    for path, text in seen:
+        assert not [x for x in secrets if x in text], path
+    # the list counts cut clips per unit and explains the blind figures' "nearby" group: neither says anything of a clip
+    assert not [x for x in secrets if x in _req(f"{base}/act")[1].decode() and x not in ("truncated", "nearby")]
+    page = next(t for p, t in seen if p == f"/act/{UNIT}")
+    data = _data(page)
+    assert set(data) == {"night", "day", "n", "done", "has_blue", "options", "single", "list", "text", "items", "second", "check"}
+    assert data["options"] == [] and data["single"] == [] and data["done"] is False and "links" not in data
+    assert data["text"] == {"answer": None, "label": "其它", "ask": "+other", "hint": "备注（可不填；选了「其它」请写这个人在做什么）"}
+    assert data["second"]["title"] == "" and "距离" in data["second"]["intro"] and "blind" not in data["second"]["intro"]
+    assert [it["i"] for it in data["items"]] == [0, 1]              # in their own order: no blind answer to sort by
+    for it in data["items"]:
+        assert set(it) == {"i", "parts", "second", "prox"} and set(it["second"]) == {"head", "lines", "rows", "options"}
+        assert set(it["parts"][0]) == {"video", "clip_from", "clip_to", "boxes", "blue", "frame_w", "frame_h", "no_box", "prox"}
+        assert it["second"]["lines"] == [] and it["parts"][0]["video"] == f"/act/{UNIT}/video/{it['i']}/0"
+    kept, bare = (next(it for it in data["items"] if it["i"] == k[x]) for x in ("bathing", "nearby"))
+    assert kept["second"]["head"] == "① 模型读到这个人在（约每 20 秒读一次）："
+    assert kept["second"]["rows"] == ["抱着宝宝（holding） · 读到 2 次", "安抚（soothing） · 读到 1 次"]
+    assert kept["second"]["options"] == [["holding:right", "对", "1", 0], ["holding:wrong", "不对", "2", 0],
+                                         ["holding:cant_tell", "看不清", "3", 0], ["soothing:right", "对", "4", 1],
+                                         ["soothing:wrong", "不对", "5", 1], ["soothing:cant_tell", "看不清", "6", 1]]
+    assert kept["parts"][0]["prox"] == [[100.0, 1, 0], [120.0, 2, 1], [140.0, None, 2]] and kept["prox"] == [0, 1]
+    assert bare["second"]["rows"] == ["做杂务（chores） · 读到 1 次"] and bare["parts"][0]["prox"] == [] and bare["prox"] == []
+
+
+def test_what_the_check_page_offers_to_add_the_box_answers_and_the_closeness_texts():
+    fz = {"day": DAY, "items": []}
+    d = act.check_data(UNIT, fz)["check"]
+    # every activity may be added; "only near" and "not with the baby" are closeness, which 距离 on the box covers
+    assert d["adds"] == [["+holding", "抱着宝宝", "q"], ["+changing", "换尿布", "w"], ["+feeding", "喂奶", "e"], ["+burping", "拍嗝", "r"],
+                         ["+bath", "洗澡 / 水中扶抱", "a"], ["+dressing_drying", "穿衣 / 擦干", "s"], ["+soothing", "安抚", "d"],
+                         ["+massage", "按摩 / 抚触", "f"], ["+play", "玩耍", "g"], ["+cleaning", "清洁护理", "h"],
+                         ["+photo", "拍照", "t"], ["+other", "其它", "y"]]
+    assert d["box"] == [["!wrong_person", dict(act.KIND_OPTIONS)["wrong_person"], "z"], ["!cant_tell", "看不清", "c"]]
+    assert d["prox"] == {"key": "x", "label": "距离:", "wrong": "错"} and d["adds_head"].startswith("② 模型没说到")
+    keys = [o[2] for o in d["adds"] + d["box"]] + [d["prox"]["key"]]
+    assert len(set(keys)) == len(keys) and not set(keys) & set("123456789")   # no key twice, none a word's mark
+
+
+def test_check_marks_save_as_one_set_per_clip_and_refuse_what_the_clip_does_not_hold(served_check):
+    base, root, _, fz = served_check
+    unit = root / "act" / UNIT
+    k = {it["kind"]: it["i"] for it in fz["items"]}
+    kept, bare = k["bathing"], k["nearby"]
+    A = act.ActStore(root)
+    assert A.first_answer_at(UNIT) is None
+    assert json.loads(_req(f"{base}/act/{UNIT}/check/marks")[1]) == {"answers": {}, "texts": {}, "reviewer": ""}
+    code, body, _ = _check(base, kept, ["~1", "!wrong_person", "+cleaning", "soothing:wrong", "+holding", "holding:right"],
+                           text="  在剪指甲，\n不是换尿布 ", reviewer="me")
+    want = ["holding:right", "soothing:wrong", "+holding", "+cleaning", "!wrong_person", "~1"]    # the tokens' own order
+    assert code == 200 and json.loads(body) == {"answers": {str(kept): want}, "texts": {str(kept): "在剪指甲， 不是换尿布"},
+                                                "reviewer": "me"}
+    assert _check(base, bare, None, text="只有备注")[0] == 200                # a note on a clip without a mark
+    saved = json.loads((unit / "act_check.json").read_text())
+    assert saved["marks"] == {str(kept): {"holding": "right", "soothing": "wrong"}}
+    assert saved["adds"] == {str(kept): ["holding", "cleaning"]} and saved["box"] == {str(kept): ["wrong_person"]}
+    assert saved["prox"] == {str(kept): [1]} and saved["notes"] == {str(kept): "在剪指甲， 不是换尿布", str(bare): "只有备注"}
+    assert saved["reviewer"] == "me" and isinstance(saved["updated_at"], int)
+    assert isinstance(A.first_answer_at(UNIT), int) and A.first_answer_at(UNIT) > 0   # blue boxes written later are not shown
+    assert _check(base, kept, ["holding:right"])[0] == 200                    # a later set replaces the earlier one; the note stays
+    log = [json.loads(x) for x in (unit / "act_check.log").read_text().splitlines()]
+    assert [(r["i"], r["marks"], r["adds"], r["box"], r["prox"], r["note"]) for r in log] == [
+        (kept, {"holding": "right", "soothing": "wrong"}, ["holding", "cleaning"], ["wrong_person"], [1], "在剪指甲， 不是换尿布"),
+        (bare, None, None, None, None, "只有备注"), (kept, {"holding": "right"}, None, None, None, "在剪指甲， 不是换尿布")]
+    assert log[2]["replaced"] == {"marks": {"holding": "right", "soothing": "wrong"}, "adds": ["holding", "cleaning"],
+                                  "box": ["wrong_person"], "prox": [1], "note": "在剪指甲， 不是换尿布"}
+    state = (unit / "act_check.json").read_bytes()
+    for bad in ({"i": kept, "answer": ["holding:right", "holding:wrong"]},   # two marks, one word
+                {"i": kept, "answer": ["holding:yes"]}, {"i": kept, "answer": ["right"]}, {"i": kept, "answer": ["chores:right"]},
+                {"i": bare, "answer": ["holding:right"]},                    # a word the model did not read in that clip
+                {"i": kept, "answer": ["~2"]},                               # a reading without a level
+                {"i": kept, "answer": ["~3"]}, {"i": bare, "answer": ["~0"]},   # no such reading; a clip that kept none
+                {"i": kept, "answer": ["+nearby"]}, {"i": kept, "answer": ["+not_with_baby"]}, {"i": kept, "answer": ["+cant_tell"]},
+                {"i": kept, "answer": ["!holding"]}, {"i": kept, "answer": ["holding"]}, {"i": kept, "answer": ["bathing:right"]},
+                {"i": kept, "answer": ["+holding", "+holding"]}, {"i": kept, "answer": "holding:right"}, {"i": kept, "answer": [5]},
+                {"i": 2, "answer": []}, {"i": "0", "answer": []}, {"i": True, "answer": []}, {"i": kept}, {"answer": []},
+                {"i": kept, "answer": [], "text": "x" * 201}, {"i": kept, "answer": [], "text": 5}, {}, []):
+        assert _req(f"{base}/act/{UNIT}/check/marks", json.dumps(bad).encode(), REVIEW, "POST")[0] == 400, bad
+    ok = json.dumps({"i": kept, "answer": ["holding:right"]}).encode()
+    assert _req(f"{base}/act/{UNIT}/check/marks", ok, {"Content-Type": "application/json"}, "POST")[0] == 403   # no X-Review
+    assert _req(f"{base}/act/9_2026-01-01_73/check/marks", ok, REVIEW, "POST")[0] == 404
+    assert (unit / "act_check.json").read_bytes() == state and not list(unit.glob("*.tmp"))
+    # odd saved values read as nothing
+    (unit / "act_check.json").write_text(json.dumps({
+        "marks": {str(kept): {"holding": "wrong", "chores": "right", "soothing": 5}, str(bare): "right", "7": {"holding": "right"}},
+        "adds": {str(kept): ["cleaning", "nearby", 5, "holding"], str(bare): "holding"}, "box": {str(kept): ["holding", "cant_tell"]},
+        "prox": {str(kept): [2, 0, "1", True, 9]}, "notes": {str(kept): 5, str(bare): "ok", "7": "x"}}))
+    assert json.loads(_req(f"{base}/act/{UNIT}/check/marks")[1]) == {
+        "answers": {str(kept): ["holding:wrong", "+holding", "+cleaning", "!cant_tell", "~0"]}, "texts": {str(bare): "ok"}, "reviewer": ""}
+    # a damaged file is shown as no marks, and is never written over
+    cut = '{"marks": {"0": {"hol'
+    (unit / "act_check.json").write_text(cut)
+    code, body, _ = _check(base, kept, ["holding:right"])
+    assert code == 400 and "cannot be read" in json.loads(body)["error"] and (unit / "act_check.json").read_text() == cut
+    assert json.loads(_req(f"{base}/act/{UNIT}/check/marks")[1])["answers"] == {}
+    assert _req(f"{base}/act/{UNIT}")[0] == 200 and _req(f"{base}/act")[0] == 200
+
+
+def test_the_two_ways_of_checking_a_unit_never_mix(served_check):
+    base, root, _, fz = served_check
+    unit = root / "act" / UNIT
+    k = {it["kind"]: it["i"] for it in fz["items"]}
+    assert _check(base, k["bathing"], ["holding:right"])[0] == 200
+    code, body, _ = _answer(base, k["bathing"], ["holding"])               # a blind answer on a unit the check page began
+    assert code == 400 and "checked on its own page" in json.loads(body)["error"] and not (unit / "act_marks.json").exists()
+    for path in (f"/act/{UNIT}/second", f"/act/{UNIT}/second/marks"):        # no second look (once it is done: see the done test)
+        assert _req(base + path)[:2] == (404, act.NO_SECOND)
+    assert _second(base, k["bathing"], "holding:right")[:2] == (404, act.NO_SECOND)
+    assert "second look" not in _req(f"{base}/act/{UNIT}")[1].decode().lower()   # nor any word of one on its page
+
+
+def test_a_unit_answered_blind_has_no_check_marks(served):
+    base, root, _, fz = served
+    assert _answer(base, 0, ["holding"])[0] == 200
+    assert _req(f"{base}/act/{UNIT}/check/marks")[0] == 404
+    code, body, _ = _check(base, 0, [])
+    assert code == 400 and "answered blind" in json.loads(body)["error"]
+    assert _check(base, done=True)[0] == 400 and act.ActStore(root).marks(UNIT)["done"] is False
+    assert not (root / "act" / UNIT / "act_check.json").exists()
+    assert "check" not in _data(_req(f"{base}/act/{UNIT}")[1].decode())     # and it keeps its blind page
+
+
+def test_a_page_left_open_from_before_the_check_page_must_be_reloaded(served):
+    base, root, _, _ = served
+    code, body, _ = _req(f"{base}/act/{UNIT}/marks", json.dumps({"i": 0, "answer": ["holding"], "list": 4}).encode(), REVIEW, "POST")
+    assert code == 400 and "reload" in json.loads(body)["error"] and act.ANSWER_LIST == 5
+    assert not (root / "act" / UNIT / "act_marks.json").exists()
+
+
+def test_a_checked_unit_is_marked_done_takes_no_more_and_shows_its_own_results(served_check):
+    base, root, _, fz = served_check
+    k = {it["kind"]: it["i"] for it in fz["items"]}
+    kept, bare = k["bathing"], k["nearby"]
+    assert _req(f"{base}/act/{UNIT}/results")[0] == 403
+    assert _check(base, kept, ["holding:right", "soothing:wrong", "+cleaning", "+other", "~1"], text="<i>剪指甲</i>")[0] == 200
+    assert _check(base, bare, ["!wrong_person"], reviewer="Made Up Reviewer")[0] == 200
+    listing = html.unescape(_req(f"{base}/act")[1].decode())
+    assert "2 of 2 answered" in listing and "shown when done" in listing
+    assert "<td class=muted>Made Up Reviewer</td>" in listing               # who is on it shows before it is done too
+    assert _check(base, done=True, reviewer="me")[0] == 200
+    assert act.ActStore(root).marks(UNIT)["done"] is True
+    for path in (f"/act/{UNIT}/second", f"/act/{UNIT}/second/marks"):        # done or not, such a unit has no second look
+        assert _req(base + path)[:2] == (404, act.NO_SECOND)
+    assert _second(base, kept, "holding:right")[:2] == (404, act.NO_SECOND)
+    assert not (root / "act" / UNIT / "act_second.json").exists()
+    # the list keeps it out of the blind figures: no row in the blind table, no pulled volume, no second-look sum
+    listing = html.unescape(_req(f"{base}/act")[1].decode())
+    assert "no finished units yet" in listing and "Second look, the model's words" not in listing
+    assert "Units checked with the model's words in sight" in listing and f"/act/{UNIT}/second" not in listing
+    # and done, nothing it serves names what the record made of a stay, the person, or a link to the pictures
+    secrets = ["bathing", "actor", "person-", "secret", "m|p", "settled", '"kind"', '"expected"', '"activity"', '"actions"', '"away"',
+               '"tracks"', '"prov"', '"readings"', "activity_id", "room_id", "windows", '"camera"', IMAGE_PREFIX, "upvbbv",
+               "evidence/", ".mp4", "系统说", "只是在宝宝身边"]
+    secrets += [it["activity"]["person_id"] for it in fz["items"]] + [it["activity"]["actor_key"] for it in fz["items"]]
+    for path in (f"/act/{UNIT}", f"/act/{UNIT}/check/marks", f"/act/{UNIT}/marks", f"/act/{UNIT}/results"):
+        code, data, headers = _req(base + path)
+        assert code == 200 and not [x for x in secrets if x in data.decode("utf-8", "replace") + json.dumps(headers)], path
+    code, body, _ = _check(base, kept, ["holding:wrong"])
+    assert code == 400 and "done" in json.loads(body)["error"]
+    data = _data(_req(f"{base}/act/{UNIT}")[1].decode())
+    assert data["done"] is True and data["links"] == [["results", f"/act/{UNIT}/results"]]   # no second look to go to
+    raw = _req(f"{base}/act/{UNIT}/results")[1].decode()
+    text = html.unescape(raw)
+    assert "<i>剪指甲" not in raw
+    assert "Check page, the model's words judged one by one (not a blind score): 2 of 3 words marked." in text
+    assert "The model's word was right in 1 of 2 judged; 1 not marked." in text
+    assert "The reviewer added an activity the model did not say on 1 of 2 clips: 清洁护理 1 · 其它 1." in text
+    assert "距离 (how close the model read the person to the baby): marked wrong in 1 of 2 readings, on the 1 clips that kept them." in text
+    assert "About the box: 框没有一直框住同一个人 1 · 看不清 0 (clips)." in text
+    assert "<tr><td>抱着宝宝（holding）</td><td>1</td><td>0</td><td>0</td><td>0</td></tr>" in text
+    assert "<tr><td>做杂务（chores）</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>" in text
+    assert "<tr><td>清洁护理</td><td>1</td></tr>" in text
+    assert (f"<tr><td>{kept + 1}</td><td>抱着宝宝（holding） 对 · 安抚（soothing） 不对</td><td>清洁护理 · 其它</td><td>距离:2 错</td>"
+            f"<td></td><td><i>剪指甲</i></td></tr>") in text
+    assert f"<tr><td>{bare + 1}</td><td></td><td></td><td></td><td>框没有一直框住同一个人</td><td></td></tr>" in text
+    for gone in ("Overall agreement", "Name backed by its readings", "Second look", "system said", "bathing", "nearby",
+                 f"/act/{UNIT}/second"):
+        assert gone not in text, gone                       # no blind figure, no second look to go to, not the record's name
+    listing = html.unescape(_req(f"{base}/act")[1].decode())
+    assert f"href='/act/{UNIT}/results'>results</a></td>" in listing and f"/act/{UNIT}/second" not in listing
+    assert "Units checked with the model's words in sight" in listing and "The model's word was right in 1 of 2 judged" in listing
+    assert "Overall agreement: nothing scored yet" in listing               # the blind figures count none of it
+
+
+def test_the_check_counts_add_up_over_units():
+    part = {"video_url": "v", "clip_from": 0, "clip_to": 50, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
+    items = [{"i": 0, "kind": "holding", "activity": {"actions": {"holding": 2, "chores": 1}},
+              "parts": [part | {"prox": [[5, 1], [25, None], [45, 2]]}]},
+             {"i": 1, "kind": "nearby", "activity": {"actions": {"chores": 1}}, "parts": [part]}]
+    fz = {"day": DAY, "did": "73", "items": items}
+    ck = {"marks": {"0": {"holding": "right", "chores": "cant_tell"}}, "adds": {"0": ["photo"], "1": ["photo", "other"]},
+          "box": {"1": ["cant_tell"]}, "prox": {"0": [2, 1], "1": [0]}, "notes": {}}
+    t = act.check_tally(fz, ck)
+    assert t["words"]["total"] == {"right": 1, "wrong": 0, "cant_tell": 1, "unmarked": 1} and t["words"]["pairs"] == 3
+    assert t["adds"]["clips"] == 2 and t["adds"]["of"] == 2 and t["adds"]["counts"]["photo"] == 2 and t["adds"]["counts"]["other"] == 1
+    assert t["box"] == {"wrong_person": 0, "cant_tell": 1}
+    assert t["prox"] == {"readings": 2, "wrong": 1, "clips": 1}             # a reading without a level is not one to judge
+    p = act.pooled_check([t, t])
+    assert p["words"]["pairs"] == 6 and p["adds"]["clips"] == 4 and p["adds"]["of"] == 4 and p["adds"]["counts"]["photo"] == 4
+    assert p["box"]["cant_tell"] == 2 and p["prox"] == {"readings": 4, "wrong": 2, "clips": 2}
+    none = act.check_lines(act.check_tally({"day": DAY, "items": [items[1]]}, {"marks": {}, "adds": {}, "box": {}, "prox": {}, "notes": {}}))
+    assert none[0] == "Check page, the model's words judged one by one: no word marked yet."
+    assert "on 0 of 1 clips." in none[1] and none[2] == "距离: no clip kept the model's closeness readings."
+
+
 # ------------------------------------------------------------------ the player, under node --
 PLAYER_NODE = shutil.which("node")
 HARNESS = Path(__file__).with_name("player_harness.js")
 
 
-def _player(tmp_path, scenario, parts, n_items=1, second=False, done=False):
+def _player(tmp_path, scenario, parts, n_items=1, second=False, done=False, check=False):
     """Run the page's own script against the fake video of ``player_harness.js``; -> its JSON answer. ``second``: the
-    second look's page of the same clips."""
+    second look's page of the same clips; ``check``: the check page's, the first clip with a red box at 1001 s of its
+    footage and three 距离 readings, the last without a level."""
     fz = {"day": DAY, "items": [{"i": i, "kind": "holding", "expected": "holding", "parts": [
         {"video_url": f"v{j}", "clip_from": a, "clip_to": b, "boxes": [], "frame_w": None, "frame_h": None, "no_box": True}
         for j, (a, b) in enumerate(parts)]} for i in range(n_items)]}
-    if second:   # the words the model read: two in the first clip, one in the next
+    if second or check:   # the words the model read: two in the first clip, one in the next
         for it in fz["items"]:
             it["activity"] = {"kind": "holding", "actions": {"holding": 2, "chores": 1} if it["i"] == 0 else {"other": 1}}
+    if check:
+        fz["items"][0]["parts"][0] |= {"boxes": [[1001, 100, 200, 300, 600]], "frame_w": 1920, "frame_h": 1080, "no_box": False,
+                                       "prox": [[1000, 1], [1020, 2], [1040, None]]}
     data = act.second_data("5_2026-11-27_73", fz, {"answers": {}, "texts": {}}) if second \
-        else act.page_data("5_2026-11-27_73", fz, done)
+        else act.check_data("5_2026-11-27_73", fz, done) if check else act.page_data("5_2026-11-27_73", fz, done)
     page = act.night_html(data)
     script = tmp_path / "player.js"
     script.write_text(page.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
@@ -2235,3 +2538,74 @@ def test_the_done_note_of_a_finished_unit_carries_its_links(tmp_path):
     out = _player(tmp_path, "done_links", [(995, 1800)], done=True)
     assert out["links"] == [["results", "/act/5_2026-11-27_73/results"], ["second look", "/act/5_2026-11-27_73/second"]]
     assert _player(tmp_path, "done_links", [(995, 1800)])["links"] == []
+
+
+@needs_node
+def test_the_check_page_marks_the_models_words_adds_activities_and_saves_to_its_own_address(tmp_path):
+    out = _player(tmp_path, "check", [(995, 1800)], n_items=2, check=True)
+    assert out["choices"] == [["抱着宝宝（holding） · 读到 2 次", "1. 对", "2. 不对", "3. 看不清"],
+                              ["做杂务（chores） · 读到 1 次", "4. 对", "5. 不对", "6. 看不清"],
+                              "② 模型没说到、但这个人做了的（可多选，可不选）",
+                              "Q. 抱着宝宝", "W. 换尿布", "E. 喂奶", "R. 拍嗝", "A. 洗澡 / 水中扶抱", "S. 穿衣 / 擦干", "D. 安抚",
+                              "F. 按摩 / 抚触", "G. 玩耍", "H. 清洁护理", "T. 拍照", "Y. 其它"]
+    assert out["boxline"] == ["框有问题：", "Z. " + dict(act.KIND_OPTIONS)["wrong_person"], "C. 看不清"] and out["boxline_hidden"] is False
+    assert out["head"] == "① 模型读到这个人在（约每 20 秒读一次）：" and "距离" in out["howto"] and out["title"] == "Activity check " + DAY
+    assert out["done_hidden"] is False and out["text_hidden"] is False and out["hint"].startswith("备注（可不填")
+    addr = "/act/5_2026-11-27_73/check/marks"
+    assert out["gets"] == [addr]
+    assert out["posts"] == [[addr, 0, ["holding:right"], None],                                   # 1
+                            [addr, 0, ["holding:right", "+cleaning"], None],                      # h: an added activity
+                            [addr, 0, ["holding:right", "+holding", "+cleaning"], None],          # q: another, beside it
+                            [addr, 0, ["holding:wrong", "+holding", "+cleaning"], None],          # 2: one mark a word, the adds stay
+                            [addr, 0, ["holding:wrong", "+holding", "+cleaning", "!wrong_person"], None],   # z
+                            [addr, 0, ["holding:wrong", "+cleaning", "!wrong_person"], None],     # q again: unticked
+                            [addr, 0, ["holding:wrong", "+cleaning", "!wrong_person"], "剪指甲"]]
+    # Mark done: clip 1 has a word without a mark and so has clip 2; then the unit is closed at the check page's address
+    assert out["confirms"] == ["2 clip(s) have a word of the model's without a mark. Mark this unit done anyway? It takes no "
+                               "more answers after that."]
+    assert out["done_post"] == [addr, {"done": True, "reviewer": ""}]
+
+
+@needs_node
+def test_the_closeness_reading_rides_on_the_box_and_its_button_the_box_and_the_key_mark_it_wrong(tmp_path):
+    out = _player(tmp_path, "prox", [(995, 1800)], n_items=2, check=True)
+    assert out["label"] == "错"
+    # nothing before the first reading; then the reading in force; nothing where the model gave no level
+    assert out["at"] == {"996": [True, ""], "1001": [False, "距离:1"], "1019": [False, "距离:1"], "1021": [False, "距离:2"],
+                         "1041": [True, "距离:2"]}
+    assert out["on_the_box"] == {"left": "50px", "top": "70px", "minWidth": "110px"}   # above the red box, at least as wide
+    assert out["off_the_box"] == {"left": "8px", "top": "8px", "minWidth": "110px"}    # no box drawn: the clip's corner
+    assert out["posts"] == [[0, ["~1"]],                 # the button, at 1021 s: the second reading
+                            [0, ["~0", "~1"]],           # the key, at 1001 s: the first
+                            [0, ["~1"]],                 # a click on the box at 1001 s: taken back
+                            [0, []]]                     # the button at 1021 s: taken back
+    assert out["class_when_marked"] == "on" and out["class_after"] == ""
+    assert out["a_click_beside_the_box"] == 0 and out["where_no_reading_is"] == 0
+    assert out["on_the_next_clip"] == [True, 0]          # a clip that kept no readings: no 距离, and the key does nothing
+
+
+@needs_node
+def test_a_done_check_unit_still_shows_its_marks_and_note_and_takes_no_change(tmp_path):
+    out = _player(tmp_path, "check_done", [(995, 1800)], n_items=2, check=True, done=True)
+    assert out["text"] == [False, True, "made-up note"]              # the note shows, and cannot be typed into
+    assert out["prox"] == [False, "距离:1", "on"]                     # the reading marked wrong still shows as marked
+    assert out["posts"] == 0 and out["done_hidden"] is True          # keys, the 错 button and a click on the box save nothing
+    assert out["text_on_a_clip_without_a_note"][0] is True           # no empty box where nothing was written
+
+
+@needs_node
+def test_the_time_bar_shows_the_clips_length_where_it_is_and_what_was_seen_and_moves_the_clip(tmp_path):
+    out = _player(tmp_path, "timebar", [(100, 140), (0, 60)])
+    assert out["at_load"] == "0:00 / 1:40"                          # the length of the whole clip, over both its parts
+    assert out["after_ten_seconds"] == ["0:10 / 1:40", "10%", "seen 11%"]   # seconds 0 to 10 were on screen
+    assert "var(--muted) 0%" in out["shaded"] and "var(--muted) 11%" in out["shaded"]
+    assert out["seen_after_a_paused_drag"] == "seen 11%"            # paused, dragged on and left there: nothing more was seen
+    assert out["moved_in_the_part"] == [125, "0:25 / 1:40", "25%"]   # a click a quarter along: 25 s into the clip
+    assert out["moved_without_pressing"] == 125                     # the pointer passing over the bar moves nothing
+    assert out["dragged"] == 130
+    assert out["into_the_next_part"].endswith("/video/0/1") and out["starts_there_at"] == 30 and out["then"] == "1:10 / 1:40"
+    assert out["after_release"] == 30
+    assert out["seen_while_dragged"] == "seen 11%"                  # the seconds the drags passed over are not seen
+    assert out["seen_after"] == "seen 12%"                          # released and playing: the second on screen is
+    assert out["replay_starts_at"] == [100, True]                   # a replay is from the clip's start, never where the bar was
+

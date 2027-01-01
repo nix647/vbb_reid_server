@@ -13,6 +13,16 @@ Only the model's words are judged, never the name the record made of them (owner
 file (``act_second.json``, ``act_second.log``): the blind answers are never touched, and the two counts are shown side by
 side, never mixed.
 
+A unit nobody has answered blind is checked in one pass instead (the check page, owner 2027-01-01: "The purpose of this
+review page is to judge the correctness of the model"; "show what the model read, the reviewer judge its correctness ...
+Add the 'how close the person was to the baby' reading ... allow the reviewer to add more activity labels and comments"):
+its page puts up the words the model read for the boxed person, each marked 对, 不对 or 看不清; below them the activities
+the reviewer may add because the model did not say them, and a note; on the red box 距离, the closeness the model read at
+that moment, with one button (错) for a reading that is wrong; and at the bottom the two answers about the box. These
+marks go to ``act_check.json`` and ``act_check.log``. Such a unit has no blind score and no second look: the reviewer
+saw the model's words while answering. The name the record made of the readings, the person and the picture site's links
+are still never sent. The units answered blind before that day keep their blind results and their second look.
+
 One activity is one known person's unbroken stay with a baby; its name is one field of it, and counts only as far as the
 activity's readings back it (owner 2026-12-23). So the results lead with the scored clips in three groups (``name_support``):
 the name is backed by its readings, the name is unsure, or there is no hands-on name (nearby).
@@ -103,8 +113,10 @@ GROUPS = 2
 _OLD_GROUP = {"feeding": "mealtime", "burping": "mealtime"}
 # The answer list's number: bump it whenever an answer is added or changes meaning. The page sends it with each answer, and an
 # answer from a page with another number is refused (that page shows old buttons: it must be reloaded); each clip's answer is
-# saved with it. 3: 喂奶 and 拍嗝 are separate answers. 4: 拍照 and 其它. Clips saved before version 3 carry no number.
-ANSWER_LIST = 4
+# saved with it. 3: 喂奶 and 拍嗝 are separate answers. 4: 拍照 and 其它. 5: the answers are unchanged, but a unit nobody has
+# answered is now checked on the check page, so a blind page left open from before must be reloaded. Clips saved before
+# version 3 carry no number.
+ANSWER_LIST = 5
 _SPLIT_SINCE = {"mealtime": 3}  # from which list a group's answers were separate buttons
 _ANSWER_SINCE = {"photo": 4, "other": 4}  # from which list an answer was a button: before it, nobody could tick it
 TEXT_ANSWER = "other"  # the answer the reviewer may put into words; the words are kept only while it is ticked
@@ -136,7 +148,22 @@ SECOND_LOCKED = b"the second look opens when the unit is marked done"
 WORD_LABELS = {"holding": "抱着宝宝", "changing": "换尿布", "feeding": "喂奶", "burping": "拍嗝", "mealtime": "喂养",
                "bathing": "洗澡", "supporting_in_water": "水中扶抱", "dressing": "穿衣", "drying": "擦干", "soothing": "安抚",
                "nearby": "只是在宝宝身边", "supervising": "在旁看护", "phone_use": "看手机", "lying_down": "躺着",
-               "chatting": "聊天", "chores": "做杂务", "walking": "走动", "idle": "没在做事", "other": "其它"}
+               "chatting": "聊天", "chores": "做杂务", "walking": "走动", "idle": "没在做事", "other": "其它",
+               "placing": "放下宝宝"}
+# The check page (a unit nobody answered blind). What the reviewer may add because the model did not say it: every
+# activity answer. "Only near" and "not with the baby" are statements about closeness, which 距离 on the box covers.
+ADD_ANSWERS = [k for k in OPTION_KEYS if k not in NOT_SCORED and k not in ("nearby", "not_with_baby")]
+ADD_KEYS = {"holding": "q", "changing": "w", "feeding": "e", "burping": "r", "bath": "a", "dressing_drying": "s",
+            "soothing": "d", "massage": "f", "play": "g", "cleaning": "h", "photo": "t", "other": "y"}
+BOX_ANSWERS = ["wrong_person", "cant_tell"]   # the answers about the box: ticked beside anything else, counted apart
+BOX_KEYS = {"wrong_person": "z", "cant_tell": "c"}
+PROX_KEY = "x"                                # flags the 距离 reading on screen as wrong, like the button on the box
+PROX_LEVELS = (1, 2, 3, 4, 5)                 # the model's closeness levels: 1 contact ... 5 out of sight
+# A clip's check answer is one set of tokens: ``word:mark`` for a word the model read, and, each a tick of its own,
+# ``+answer`` (an added activity), ``!answer`` (about the box) and ``~n`` (the clip's n-th 距离 reading is wrong).
+ADD, BOX, PROX = "+", "!", "~"
+CHECK_FILE, CHECK_LOG = "act_check.json", "act_check.log"
+NO_SECOND = b"this unit is checked on its own page: it has no second look"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 MARGIN_S = 5            # footage kept before an activity's start and after its last second
@@ -374,6 +401,25 @@ def _boxes(tracks: dict, rec_start: float, seen: dict, lo: float, hi: float, lo_
     return [[round(vt, 3), *box] for vt, _, _, box, _ in _picks(tracks, rec_start, seen, lo, hi, lo_open)]
 
 
+def _prox(a: dict, rec_start: float, lo: float, hi: float, lo_open: bool = False) -> list[list] | None:
+    """``[video_t, level]`` for the activity's readings that fall in [lo, hi] (board time; ``lo`` excluded with
+    ``lo_open``), in time order: the closeness the model read of the person in the window whose first frame was taken at
+    that second (``readings``: ``[second, action, level]``, level 1..5, or None where the model gave none). ``video_t``
+    is that second in the recording, to the second: a reading covers some 20 seconds, so the board's clock is near
+    enough. None when the activity came without readings (a stay recorded before they were kept): nothing is frozen."""
+    rd = a.get("readings")
+    if not isinstance(rd, list):
+        return None
+    out = []
+    for r in rd:
+        if not (isinstance(r, (list, tuple)) and len(r) >= 3 and _num(r[0])):
+            continue
+        if r[0] < lo or r[0] > hi or (lo_open and r[0] == lo):
+            continue
+        out.append([round(max(0.0, r[0] - rec_start), 3), r[2] if type(r[2]) is int and r[2] in PROX_LEVELS else None])
+    return sorted(out, key=lambda e: e[0])
+
+
 def _seen(a: dict) -> dict[int, float]:
     """Track id -> the earliest time the activity says that track was seen."""
     seen: dict[int, float] = {}
@@ -499,7 +545,7 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
                 return True
         except (OSError, ValueError, AttributeError):
             pass
-        if (f.parent / "act_marks.json").exists():
+        if (f.parent / "act_marks.json").exists() or (f.parent / CHECK_FILE).exists():   # blind answers, or the check page's marks
             log(f"[act] {f.parent.name}: frozen.json is unreadable and the unit has answers: left as it is")
             return True
         log(f"[act] {f.parent.name}: frozen.json is unreadable and the unit has no answers: drawn again")
@@ -628,6 +674,9 @@ def build(client, root, facility_id, day: str, n_per_board: int = 20, seed: int 
                 parts.append({"video_url": rec["url"], "clip_from": round(max(0, lo - rec["start"]), 3),
                               "clip_to": round(hi - rec["start"], 3), "boxes": boxes,
                               "frame_w": tr["w"] if tr else None, "frame_h": tr["h"] if tr else None, "no_box": not boxes})
+                prox = _prox(a, rec["start"], lo, hi, lo_open=lo_open)
+                if prox is not None:
+                    parts[-1]["prox"] = prox
             row = {k: v for k, v in a.items() if k not in ("_chain", "_cut")}
             items.append({"i": idx, "did": did, "kind": a["kind"], "expected": scored_group(a["kind"]), "activity": row,
                           "truncated": a["_cut"], **parts[0], "parts": parts})
@@ -993,25 +1042,121 @@ class ActStore:
                                      "replaced": old, "reviewer": sec["reviewer"]}, ensure_ascii=False) + "\n")
         return sec
 
-    def first_answer_at(self, night: str):
-        """When the unit's first answer (or its done mark) was saved, from ``act_marks.log``; None when nobody has answered.
-        A unit with answers whose log cannot be read counts as answered from the start (0)."""
-        unit = self.root / night
-        log = unit / "act_marks.log"
-        if not log.exists():
-            return 0 if (unit / "act_marks.json").exists() else None
-        first = None
+    def check(self, night: str, frozen: dict, strict: bool = False) -> dict:
+        """The unit's check-page marks (``act_check.json``), per clip of the unit: ``marks`` (for each word the model read
+        there, one of ``SECOND_MARKS``), ``adds`` (activities the reviewer added, of ``ADD_ANSWERS``), ``box`` (of
+        ``BOX_ANSWERS``), ``prox`` (which of the clip's 距离 readings were marked wrong: their numbers, ``prox_readings``)
+        and ``notes``. Anything else saved there reads as nothing. A file that cannot be read shows as no marks, so that
+        the pages still open; ``strict`` (a save) raises ValueError instead, so that such a file is never written over."""
+        out = {"marks": {}, "adds": {}, "box": {}, "prox": {}, "notes": {}, "reviewer": "", "updated_at": None}
+        f = self.root / night / CHECK_FILE
         try:
-            for line in log.read_text(encoding="utf-8").splitlines():
-                try:
-                    o = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(o, dict) and _num(o.get("at")):
-                    first = o["at"] if first is None else min(first, o["at"])
-        except OSError:
-            return 0
-        return 0 if first is None else first
+            m = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            if not isinstance(m, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):
+            if strict:
+                raise ValueError("the saved check marks cannot be read: nothing is written over them") from None
+            return out
+        got = {name: m.get(name) if isinstance(m.get(name), dict) else {} for name in ("marks", "adds", "box", "prox", "notes")}
+        for it in frozen["items"]:
+            k = str(it["i"])
+            v = got["marks"].get(k)
+            kept = {w: v[w] for w, _ in read_words(it) if isinstance(v.get(w), str) and v[w] in _SECOND} if isinstance(v, dict) else {}
+            if kept:
+                out["marks"][k] = kept
+            for name, known in (("adds", ADD_ANSWERS), ("box", BOX_ANSWERS),
+                                ("prox", [r[0] for r in prox_readings(it) if r[3] is not None])):
+                v = got[name].get(k)
+                kept = [x for x in known if any(type(y) is type(x) and y == x for y in v)] if isinstance(v, list) else []
+                if kept:
+                    out[name][k] = kept
+            if isinstance(got["notes"].get(k), str) and got["notes"][k]:
+                out["notes"][k] = got["notes"][k]
+        out["reviewer"], out["updated_at"] = str(m.get("reviewer") or ""), m.get("updated_at")
+        return out
+
+    def save_check(self, night: str, frozen: dict, body) -> dict:
+        """One clip's check-page answer, as the page sends it: ``i``, ``answer`` (the clip's whole set of tokens,
+        ``check_tokens``: at most one mark a word; an empty list for nothing) and, when the note changed, ``text`` (empty
+        clears it; without the key the saved note stays); and/or ``done: true``, which closes the unit like a blind one
+        (``act_marks.json``). Refused for a unit that was answered blind (the two ways of checking never mix) and for a
+        unit that is done. Writes ``act_check.json`` and a line in ``act_check.log``."""
+        if not isinstance(body, dict):
+            raise ValueError("the answer must be an object")
+        has_answer = "i" in body or "answer" in body
+        done = body.get("done") is True
+        if not has_answer and not done:
+            raise ValueError("nothing to save")
+        at = int(time.time())
+        with _ACT_LOCK:
+            m = self.marks(night)
+            if m["answers"]:
+                raise ValueError("this unit was answered blind: it is not checked on this page")
+            if has_answer:
+                if m["done"]:
+                    raise ValueError("this unit is done: its answers can no longer be changed")
+                i, a = body.get("i"), body.get("answer")
+                if type(i) is not int or not 0 <= i < len(frozen["items"]):
+                    raise ValueError(f"bad clip number {i!r}")
+                known = check_tokens(frozen["items"][i])
+                if not isinstance(a, list) or any(not isinstance(x, str) or x not in known for x in a) or len(set(a)) != len(a) \
+                        or len({known[x][1] for x in a if known[x][0] == "marks"}) != sum(known[x][0] == "marks" for x in a):
+                    raise ValueError(f"bad answer {a!r}: for each word read in this clip one of 对, 不对, 看不清, or none; "
+                                     f"added activities, the box answers and 距离 readings of this clip, each once")
+                note = _text(body["text"]) if "text" in body else None
+                ck, k = self.check(night, frozen, strict=True), str(i)
+                old = {name: ck[name].get(k) for name in ("marks", "adds", "box", "prox")} | {"note": ck["notes"].get(k)}
+                new = {"marks": {}, "adds": [], "box": [], "prox": []}
+                for x in known:             # in the tokens' own order, whatever order the page sent
+                    if x in a and known[x][0] == "marks":
+                        new["marks"][known[x][1]] = known[x][2]
+                    elif x in a:
+                        new[known[x][0]].append(known[x][1])
+                for name, v in new.items():
+                    if v:
+                        ck[name][k] = v
+                    else:
+                        ck[name].pop(k, None)
+                if note:
+                    ck["notes"][k] = note
+                elif note is not None:
+                    ck["notes"].pop(k, None)
+                ck["reviewer"] = str(body.get("reviewer") or "")[:40] or ck["reviewer"]
+                ck["updated_at"] = at
+                _atomic_json(self.root / night / CHECK_FILE, ck)
+                with (self.root / night / CHECK_LOG).open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"at": at, "i": i, **{name: ck[name].get(k) for name in new}, "note": ck["notes"].get(k),
+                                         "replaced": old, "reviewer": ck["reviewer"]}, ensure_ascii=False) + "\n")
+        if done:
+            self.save(night, frozen, {"done": True, "reviewer": body.get("reviewer")})
+        return self.check(night, frozen)
+
+    def first_answer_at(self, night: str):
+        """When the unit's first answer (or its done mark) was saved, from ``act_marks.log`` and ``act_check.log``; None
+        when nobody has answered. A unit with answers whose log cannot be read counts as answered from the start (0)."""
+        unit = self.root / night
+        firsts = []
+        for log, data in ((unit / "act_marks.log", unit / "act_marks.json"), (unit / CHECK_LOG, unit / CHECK_FILE)):
+            if not log.exists():
+                if data.exists():
+                    return 0
+                continue
+            first = None
+            try:
+                for line in log.read_text(encoding="utf-8").splitlines():
+                    try:
+                        o = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(o, dict) and _num(o.get("at")):
+                        first = o["at"] if first is None else min(first, o["at"])
+            except OSError:
+                return 0
+            if first is None:
+                return 0
+            firsts.append(first)
+        return min(firsts) if firsts else None
 
     def mark_opened(self, night: str) -> None:
         """Note when the unit's page is first served (once; a later visit changes nothing)."""
@@ -1086,6 +1231,8 @@ class ActStore:
             m = self.marks(night)
             if has_answer and m["done"]:
                 raise ValueError("this unit is done: its answers can no longer be changed")
+            if has_answer and (self.root / night / CHECK_FILE).exists():
+                raise ValueError("this unit is checked on its own page: reload it")
             lines = []
             if has_answer:
                 lines.append({"at": at, "i": i, "answer": new, "replaced": m["answers"].get(str(i)), "list": ANSWER_LIST,
@@ -1171,9 +1318,9 @@ def pooled_second(tallies: list[dict]) -> dict:
     return out
 
 
-def second_lines(st: dict) -> list[str]:
-    """The second look in words: how many of the model's words were judged, and how many of those were right."""
-    head = "Second look, the model's words judged one by one"
+def second_lines(st: dict, head: str = "Second look, the model's words judged one by one") -> list[str]:
+    """The second look in words: how many of the model's words were judged, and how many of those were right. ``head``:
+    the check page reports its words the same way under its own heading."""
     if not st["marked"]:
         return [f"{head}: no word marked yet."]
     c = st["total"]
@@ -1190,6 +1337,102 @@ def second_reply(sec: dict) -> dict:
     ``word:mark``, and the notes."""
     return {"answers": {k: [f"{w}:{m}" for w, m in v.items()] for k, v in sec["marks"].items()},
             "texts": dict(sec["notes"]), "reviewer": sec["reviewer"]}
+
+
+# ------------------------------------------------------------------------------ the check page --
+def is_check(mk: dict) -> bool:
+    """Whether a unit is checked on the check page: every unit but those that hold blind answers (those keep their blind
+    page, their blind results and their second look)."""
+    return not mk.get("answers")
+
+
+def prox_readings(it: dict) -> list[tuple]:
+    """``(n, part, video_t, level)`` for a clip's 距离 readings as the draw froze them (``_prox``), in the footage's order;
+    ``n`` counts them from 0 and is how a flagged reading is saved. A reading without a level keeps its number and can be
+    neither shown nor flagged. [] for a clip drawn before the readings were kept."""
+    out = []
+    for j, p in enumerate(it.get("parts") or []):
+        for e in (p.get("prox") if isinstance(p, dict) and isinstance(p.get("prox"), list) else []):
+            if isinstance(e, list) and len(e) == 2 and _num(e[0]) and (e[1] is None or (type(e[1]) is int and e[1] in PROX_LEVELS)):
+                out.append((len(out), j, e[0], e[1]))
+    return out
+
+
+def check_tokens(it: dict) -> dict:
+    """Every token a clip's check answer may hold, in the order they are kept, and what each means: ``word:mark`` ->
+    ``("marks", word, mark)``; ``+answer`` -> ``("adds", answer)``; ``!answer`` -> ``("box", answer)``; ``~n`` ->
+    ``("prox", n)``, for the 距离 readings that carry a level."""
+    out = {f"{w}:{k}": ("marks", w, k) for w, _ in read_words(it) for k in _SECOND}
+    out.update({ADD + k: ("adds", k) for k in ADD_ANSWERS})
+    out.update({BOX + k: ("box", k) for k in BOX_ANSWERS})
+    out.update({f"{PROX}{r[0]}": ("prox", r[0]) for r in prox_readings(it) if r[3] is not None})
+    return out
+
+
+def check_reply(ck: dict) -> dict:
+    """The check marks as the page reads them, in the shape of the blind answers: per clip its set of tokens, and the
+    notes."""
+    answers: dict[str, list] = defaultdict(list)
+    for k, v in ck["marks"].items():
+        answers[k] += [f"{w}:{m}" for w, m in v.items()]
+    for name, sign in (("adds", ADD), ("box", BOX), ("prox", PROX)):
+        for k, v in ck[name].items():
+            answers[k] += [f"{sign}{x}" for x in v]
+    return {"answers": dict(answers), "texts": dict(ck["notes"]), "reviewer": ck["reviewer"]}
+
+
+def check_tally(frozen: dict, ck: dict) -> dict:
+    """A unit checked on the check page, in counts. ``words``: the model's words judged one by one (``second_tally``).
+    ``adds``: on how many ``clips`` of ``of`` the reviewer added an activity the model did not say, and how often each.
+    ``box``: on how many clips each box answer was ticked. ``prox``: how many 距离 readings the unit's clips carry
+    (``readings``, on ``clips`` clips) and how many were marked ``wrong``; a reading nobody flagged counts as not wrong,
+    so this is a count of flags, not a judged share. The reviewer saw the model's words: none of this is a blind score."""
+    adds = {"clips": 0, "of": len(frozen["items"]), "counts": {k: 0 for k in ADD_ANSWERS}}
+    box = {k: 0 for k in BOX_ANSWERS}
+    prox = {"readings": 0, "wrong": 0, "clips": 0}
+    for it in frozen["items"]:
+        k = str(it["i"])
+        got = ck["adds"].get(k) or []
+        adds["clips"] += bool(got)
+        for a in got:
+            adds["counts"][a] += 1
+        for a in ck["box"].get(k) or []:
+            box[a] += 1
+        ids = [r[0] for r in prox_readings(it) if r[3] is not None]
+        prox["readings"] += len(ids)
+        prox["clips"] += bool(ids)
+        prox["wrong"] += sum(1 for x in ck["prox"].get(k) or [] if x in ids)
+    return {"words": second_tally(frozen, ck), "adds": adds, "box": box, "prox": prox}
+
+
+def pooled_check(tallies: list[dict]) -> dict:
+    """Units checked on the check page added up: plain sums."""
+    out = {"words": pooled_second([t["words"] for t in tallies]), "adds": {"clips": 0, "of": 0, "counts": {k: 0 for k in ADD_ANSWERS}},
+           "box": {k: 0 for k in BOX_ANSWERS}, "prox": {"readings": 0, "wrong": 0, "clips": 0}}
+    for t in tallies:
+        for k in ("clips", "of"):
+            out["adds"][k] += t["adds"][k]
+        for k, v in t["adds"]["counts"].items():
+            out["adds"]["counts"][k] += v
+        for k, v in t["box"].items():
+            out["box"][k] += v
+        for k, v in t["prox"].items():
+            out["prox"][k] += v
+    return out
+
+
+def check_lines(ct: dict) -> list[str]:
+    """The check page's result in words: the model's words, what the reviewer added, 距离, and the box."""
+    labels = dict(KIND_OPTIONS)
+    added = " · ".join(f"{labels[k]} {v}" for k, v in ct["adds"]["counts"].items() if v)
+    p = ct["prox"]
+    return second_lines(ct["words"], "Check page, the model's words judged one by one") + [
+        f"The reviewer added an activity the model did not say on {ct['adds']['clips']} of {ct['adds']['of']} clips"
+        + (f": {added}." if added else "."),
+        (f"距离 (how close the model read the person to the baby): marked wrong in {p['wrong']} of {p['readings']} readings, "
+         f"on the {p['clips']} clips that kept them. A reading nobody marked counts as not wrong.") if p["readings"]
+        else "距离: no clip kept the model's closeness readings.",
+        "About the box: " + " · ".join(f"{labels[k].split('（')[0]} {v}" for k, v in ct["box"].items()) + " (clips)."]
 
 
 # ---------------------------------------------------------------------------------- the pages --
@@ -1275,6 +1518,55 @@ def second_data(night: str, fz: dict, mk: dict, blue: dict | None = None) -> dic
     return d
 
 
+_CHECK_INTRO = ("Watch the clip: a red box is drawn around one person. ① shows the words the model read for THAT person "
+                "during the clip (about one reading every 20 seconds): mark each 对 (the person did that at some point in "
+                "the clip), 不对 or 看不清. ② Tick anything the person did that the model did not say; a note is optional. "
+                "距离 on the box, where a clip kept it, is how close the model read the person to the baby at that moment "
+                "(1 碰着 · 2 伸手可及 · 3 几步 · 4 远 · 5 看不见): click 错 on the box, or press X, when it is wrong. If the "
+                "box is empty, loses the person or jumps to someone else, tick the box answer at the bottom. Keys: 1 2 3 "
+                "mark the first word, 4 5 6 the second, 7 8 9 the third; the letter in front of an answer ticks it; "
+                "← → move, space replays.")
+_CHECK_HEAD = "① " + _SECOND_HEAD
+_CHECK_NONE = "① " + _SECOND_NONE
+_CHECK_ADDS = "② 模型没说到、但这个人做了的（可多选，可不选）"
+_CHECK_BOX = "框有问题："
+
+
+def check_data(night: str, fz: dict, done: bool = False, blue: dict | None = None) -> dict:
+    """What the browser receives for a unit checked on the check page: ``page_data`` (the same footage route and boxes,
+    still no link to the picture site, nothing about who the person is, and not the name the record made of the stay)
+    and, for each clip, the words the model read there as rows to judge (as in ``second_data``); for each part where the
+    draw kept them, the 距离 readings (``prox``: ``[video_t, level, n]``, a later part opening with the reading still in
+    force); per clip the numbers of the readings that can be flagged (``prox``); and, for the page, the activities the
+    reviewer may add, the box answers and the texts of 距离 (``check``). The clips come in their own order."""
+    d = page_data(night, fz, done, blue)
+    labels = dict(KIND_OPTIONS)
+    for it, out in zip(fz["items"], d["items"]):
+        seen = read_words(it)
+        out["second"] = {"head": _CHECK_HEAD if seen else _CHECK_NONE, "lines": [],
+                         "rows": [f"{_word(w)} · 读到 {n} 次" for w, n in seen],
+                         "options": [[f"{w}:{k}", label, str(r * 3 + j + 1) if r < 3 else "", r]
+                                     for r, (w, _) in enumerate(seen) for j, (k, label) in enumerate(SECOND_MARKS)]}
+        readings, last = prox_readings(it), None
+        out["prox"] = [r[0] for r in readings if r[3] is not None]
+        for j, part in enumerate(out["parts"]):
+            mine = [[t, level, m] for m, pj, t, level in readings if pj == j]
+            if last is not None and not (mine and mine[0][0] <= part["clip_from"]):
+                mine.insert(0, [part["clip_from"], last[1], last[2]])   # the reading still in force when this part opens
+            part["prox"] = mine
+            last = mine[-1] if mine else last
+    d["options"], d["single"] = [], []
+    d["text"] = {"answer": None, "label": labels[TEXT_ANSWER], "ask": ADD + TEXT_ANSWER,
+                 "hint": "备注（可不填；选了「其它」请写这个人在做什么）"}
+    d["second"] = {"title": "", "intro": _CHECK_INTRO}
+    d["check"] = {"adds_head": _CHECK_ADDS, "adds": [[ADD + k, labels[k], ADD_KEYS[k]] for k in ADD_ANSWERS],
+                  "box_head": _CHECK_BOX, "box": [[BOX + k, labels[k], BOX_KEYS[k]] for k in BOX_ANSWERS],
+                  "prox": {"key": PROX_KEY, "label": "距离:", "wrong": "错"}}
+    if done:
+        d["links"] = [["results", f"/act/{night}/results"]]
+    return d
+
+
 def _pct(x) -> str:
     return "" if x is None else f"{x:.1%}"
 
@@ -1316,7 +1608,7 @@ _POOL_NOTE = ("No bound is shown here: days differ in volume and in how many cli
 
 def index_html(A: ActStore) -> str:
     e = html.escape
-    rows, cover, done_units, seconds = [], [], [], []
+    rows, cover, done_units, seconds, checks = [], [], [], [], []
     for night in A.nights():
         fz, mk = A.frozen(night), A.marks(night)
         if fz is None:  # frozen.json cannot be read: say so, and carry on with the other units
@@ -1325,7 +1617,15 @@ def index_html(A: ActStore) -> str:
             continue
         n = len(fz["items"])
         answered = len(mk["answers"])
-        if mk["done"]:
+        if is_check(mk):   # checked on the check page: its clips with a mark, and no blind figure
+            ck = A.check(night, fz)
+            answered = len({k for name in ("marks", "adds", "box", "prox", "notes") for k in ck[name]})
+            mk = {**mk, "reviewer": mk["reviewer"] or ck["reviewer"]}   # until it is done the name is with its check marks
+        if mk["done"] and is_check(mk):
+            checks.append(check_tally(fz, ck))
+            state = "done"
+            res = f"<a href='/act/{e(night)}/results'>results</a>"
+        elif mk["done"]:
             done_units.append((fz, mk))
             seconds.append(second_tally(fz, A.second(night, fz)))
             state = "done"
@@ -1348,8 +1648,8 @@ def index_html(A: ActStore) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check</title>{_STYLE}</head>
 <body><main><p><a href="/">← nightly name check</a></p><h2>Activity check</h2>
 <p class=muted>Each morning, for each board, a random sample of yesterday's activities the cameras saw. Open a unit, watch each
-clip, and say what the person in the red box is doing. Then press "Mark done": results appear only after that, and a done
-unit takes no more answers.</p>
+clip, and mark what the model read about the person in the red box. Then press "Mark done": results appear only after that,
+and a done unit takes no more answers.</p>
 <table><tr><th>day</th><th>facility</th><th>board</th><th>answered</th><th>status</th><th>result</th><th>reviewer</th></tr>{''.join(rows)}</table>
 <h3>What became of each board's day</h3>
 <table><tr><th>day</th><th>board</th>{_COVERAGE_HEAD}</tr>{''.join(cover)}</table>
@@ -1365,6 +1665,7 @@ unit takes no more answers.</p>
 <p>{e(split_text(p['split']))}</p>
 {f"<p>{'<br>'.join(e(x) for x in second_lines(pooled_second(seconds)))}</p>" if seconds else ""}
 <p class=muted>{e(_POOL_NOTE)}</p>
+{f"<h3>Units checked with the model's words in sight</h3><p><b>{'<br>'.join(e(x) for x in check_lines(pooled_check(checks)))}</b></p><p class=muted>{len(checks)} finished units. The figures above this heading are from the units answered blind, and count none of these.</p>" if checks else ""}
 </main></body></html>"""
 
 
@@ -1428,6 +1729,44 @@ def results_html(night: str, fz: dict, mk: dict, blue_shown: bool = False, sec: 
 </main></body></html>"""
 
 
+def check_results_html(night: str, fz: dict, ck: dict, blue_shown: bool = False) -> str:
+    """The results of a unit checked on the check page: the model's words judged one by one, what the reviewer added,
+    距离 and the box, then each clip's marks. No blind figure: the reviewer saw the model's words while answering."""
+    e = html.escape
+    ct = check_tally(fz, ck)
+    labels, marked = dict(KIND_OPTIONS), dict(SECOND_MARKS)
+    word_rows = "".join(
+        f"<tr><td>{e(_word(w))}</td><td>{c['right']}</td><td>{c['wrong']}</td><td>{c['cant_tell']}</td><td>{c['unmarked']}</td></tr>"
+        for w, c in sorted(ct["words"]["words"].items(), key=lambda x: (-sum(x[1].values()), x[0])))
+    add_rows = "".join(f"<tr><td>{e(labels[k])}</td><td>{v}</td></tr>" for k, v in ct["adds"]["counts"].items() if v)
+    clip_rows = []
+    for it in fz["items"]:
+        k = str(it["i"])
+        levels = {r[0]: r[3] for r in prox_readings(it)}
+        cells = [" · ".join(f"{_word(w)} {marked[m]}" for w, m in (ck["marks"].get(k) or {}).items()),
+                 " · ".join(labels[a] for a in ck["adds"].get(k) or []),
+                 " · ".join(f"距离:{levels[x]} 错" for x in ck["prox"].get(k) or [] if levels.get(x) is not None),
+                 " · ".join(labels[a].split("（")[0] for a in ck["box"].get(k) or []), ck["notes"].get(k, "")]
+        if any(cells):
+            clip_rows.append(f"<tr><td>{it['i'] + 1}</td>" + "".join(f"<td>{e(c)}</td>" for c in cells) + "</tr>")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Activity check results</title>{_STYLE}</head>
+<body><main><p><a href="/act">← all units</a></p><h2>Activity check, {e(fz['day'])}, board {e(str(fz.get('did') or ''))}</h2>
+<p><b>{'<br>'.join(e(x) for x in check_lines(ct))}</b></p>
+<p class=muted>This unit was checked with the model's words in sight, so it has no blind score and no second look. A word
+is right when the person did that at some point in the clip.</p>
+<p class=muted>Blue boxes (SAM 3 following the person where the red box is missing): {'shown on this unit' if blue_shown else 'not shown on this unit'}.</p>
+<h3>What became of the day</h3>
+<table><tr>{_COVERAGE_HEAD}</tr><tr>{_coverage_cells(fz)}</tr></table>
+<h3>The model's words, judged one by one</h3>
+<table><tr><th>word the model read</th><th>对</th><th>不对</th><th>看不清</th><th>not marked</th></tr>{word_rows or '<tr><td colspan=5 class=muted>none</td></tr>'}</table>
+<h3>What the reviewer added: the model did not say it</h3>
+<table><tr><th>activity</th><th>clips</th></tr>{add_rows or '<tr><td colspan=2 class=muted>none</td></tr>'}</table>
+<h3>Marks and notes by clip</h3>
+<table><tr><th>clip</th><th>the model's words</th><th>added</th><th>距离</th><th>box</th><th>note</th></tr>{''.join(clip_rows) or '<tr><td colspan=6 class=muted>none</td></tr>'}</table>
+</main></body></html>"""
+
+
 def night_html(data: dict) -> str:
     return _NIGHT.replace("__DATA__", _js(data))
 
@@ -1446,6 +1785,17 @@ _NIGHT = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 .bar button.on{outline:2px solid var(--accent)}
 .blue{color:#3b82f6;font-weight:600}.red{color:#ef4444;font-weight:600}
 #status.bad{color:var(--bad)}
+.time{display:flex;align-items:center;gap:10px;margin-top:8px}
+#tnow,#tseen{font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+#track{position:relative;flex:1;height:12px;border-radius:6px;background:var(--line);cursor:pointer;touch-action:none}
+#now{position:absolute;top:-4px;left:0;width:4px;height:20px;margin-left:-2px;border-radius:2px;background:var(--accent);pointer-events:none}
+#prox{position:absolute;left:8px;top:8px;box-sizing:border-box;height:30px;display:flex;justify-content:space-between;align-items:center;gap:10px;
+  padding:0 4px 0 8px;background:rgba(8,10,14,.9);border:3px solid #ef4444;border-radius:7px 7px 0 0;color:#fff;font-size:15px;font-weight:700;white-space:nowrap}
+#prox[hidden]{display:none}
+#prox button{font-size:14px;font-weight:600;padding:1px 11px;border-radius:5px;border:1.5px solid #fff;background:transparent;color:#fff;cursor:pointer}
+#prox.on{background:#ef4444}
+#prox.on button{background:#fff;color:#ef4444}
+#boxline button{padding:4px 10px;font-size:13.5px}
 </style></head><body><main>
 <div class="bar"><a href="/act">← all units</a><b id="title"></b><span id="progress"></span>
 <label class="muted">Your name <input id="reviewer" maxlength="40" style="width:9em"></label><span id="status" class="muted"></span></div>
@@ -1458,7 +1808,9 @@ If the box is empty, loses the person or jumps to someone else, use the answer a
 <p class="muted" id="bluenote" hidden>Where the board lost the person between two <span class="red">red boxes</span>, a
 <span class="blue">blue box</span> may carry on: a computer followed the same person there. Read the red and the blue box as one box.</p>
 <p class="muted" id="donenote" hidden>This unit is marked done: its answers can no longer be changed.</p>
-<div class="stage"><video id="v" muted playsinline preload="auto"></video><canvas id="c"></canvas></div>
+<div class="stage"><video id="v" muted playsinline preload="auto"></video><canvas id="c"></canvas>
+<div id="prox" hidden><span id="proxd"></span><button id="proxx"></button></div></div>
+<div class="time"><span id="tnow" class="muted"></span><div id="track"><div id="now"></div></div><span id="tseen" class="muted"></span></div>
 <div class="bar"><button id="replay">↻ Replay</button><button id="toggle">Pause</button><span class="muted">Speed</span>
 <span id="rates"></span></div>
 <p class="bad" id="vnote" hidden></p>
@@ -1467,6 +1819,7 @@ If the box is empty, loses the person or jumps to someone else, use the answer a
 <p id="secondq" hidden style="font-size:16px;font-weight:600;margin:0"></p>
 <div class="choices" id="choices"></div>
 <input id="text" maxlength=""" + str(TEXT_MAX) + """ hidden style="width:100%;max-width:44em;padding:6px 8px;font-size:15px">
+<div class="bar muted" id="boxline" hidden></div>
 <div class="bar"><button id="prev">← Back</button><button id="next">Next →</button><button id="done">Mark done</button></div>
 <script>
 const D = __DATA__;
@@ -1474,7 +1827,7 @@ const $ = id => document.getElementById(id);
 const v = $("v"), c = $("c"), ctx = c.getContext("2d");
 let cur = 0, part = 0, switching = false, finished = false, answers = {}, texts = {}, draft = {}, loaded = false, rate = 1, drawn = -1;
 const FROM_START = "▶ play from the start of the clip";
-const MARKS = "/act/" + D.night + (D.second ? "/second/marks" : "/marks");   // where this page's answers are read and saved
+const MARKS = "/act/" + D.night + (D.check ? "/check/marks" : D.second ? "/second/marks" : "/marks");   // where this page's answers are read and saved
 $("title").textContent = "Activity check " + D.day + (D.second ? D.second.title : "");
 $("text").placeholder = D.text.hint;
 function status(t, bad){ $("status").textContent = t; $("status").className = bad ? "bad" : "muted"; }
@@ -1484,8 +1837,15 @@ D.items.forEach(it => it.parts.forEach(p => { p.boxes.sort((a, b) => a[0] - b[0]
 if (D.has_blue) $("bluenote").hidden = false;
 // The answers on offer: the page's own, or on a page whose clips each bring theirs (D.second) the current clip's: there a
 // clip's answers come in rows (one row a word, three marks), and at most one answer of a row is ticked.
-const opts = () => (D.second ? item().second.options : D.options);
+// On the check page (D.check) a clip's answers are its rows plus ticks that each stand on their own: an activity the
+// reviewer adds ("+"), an answer about the box ("!"), a 距离 reading marked wrong ("~").
+const free = x => "+!~".includes(x[0]);
+const opts = () => !D.second ? D.options : !D.check ? item().second.options
+  : item().second.options.concat(D.check.adds, D.check.box, item().prox.map(m => ["~" + m, "", "", -1]));
 const row = x => x.slice(0, x.lastIndexOf(":"));
+// a clip still to do: no answer yet; on the check page, a word of the model's without a mark
+const todo = it => !D.check ? !(String(it.i) in answers)
+  : it.second.rows.some((_, r) => !(answers[String(it.i)] || []).some(x => it.second.options.some(o => o[0] === x && o[3] === r)));
 function button(o){ const b = document.createElement("button"); b.textContent = (o[2] ? o[2].toUpperCase() + ". " : "") + o[1]; b.dataset.v = o[0];
   b.onclick = () => { b.blur(); toggle(o[0]); }; return b; }
 function choices(){ const ch = $("choices"); ch.replaceChildren();
@@ -1493,8 +1853,14 @@ function choices(){ const ch = $("choices"); ch.replaceChildren();
   item().second.rows.forEach((label, r) => { const line = document.createElement("div"), name = document.createElement("span");
     line.style.cssText = "grid-column:1/-1;display:flex;gap:6px;align-items:center;flex-wrap:wrap"; name.textContent = label;
     name.style.cssText = "min-width:14em;font-size:15px"; line.appendChild(name);
-    opts().filter(o => o[3] === r).forEach(o => line.appendChild(button(o))); ch.appendChild(line); }); }
+    opts().filter(o => o[3] === r).forEach(o => line.appendChild(button(o))); ch.appendChild(line); });
+  if (!D.check) return;
+  const head = document.createElement("div"); head.textContent = D.check.adds_head;
+  head.style.cssText = "grid-column:1/-1;font-size:16px;font-weight:600;margin-top:10px"; ch.appendChild(head);
+  D.check.adds.forEach(o => ch.appendChild(button(o))); }
 if (!D.second) choices();
+if (D.check) { const bl = $("boxline"), head = document.createElement("span"); head.textContent = D.check.box_head; bl.appendChild(head);
+  D.check.box.forEach(o => bl.appendChild(button(o))); bl.hidden = false; $("proxx").textContent = D.check.prox.wrong; }
 [1, 2, 4].forEach(r => { const b = document.createElement("button"); b.textContent = r + "×"; b.dataset.r = r;
   b.onclick = () => { rate = r; v.playbackRate = r; marks(); }; $("rates").appendChild(b); });
 // The text box goes with one answer (D.text.answer) and shows only while that answer is ticked for the clip; on a page whose
@@ -1504,25 +1870,73 @@ if (!D.second) choices();
 const words = k => (k in draft ? draft[k] : texts[k] || "");
 function marks(){ const k = String(item().i), set = answers[k] || [], tx = $("text");
   if (D.second && drawn !== cur) { drawn = cur; choices(); }
-  document.querySelectorAll("#choices button").forEach(b => b.classList.toggle("on", set.includes(b.dataset.v)));
+  document.querySelectorAll("#choices button, #boxline button").forEach(b => b.classList.toggle("on", set.includes(b.dataset.v)));
   document.querySelectorAll("#rates button").forEach(b => b.classList.toggle("on", Number(b.dataset.r) === rate));
-  tx.hidden = !!D.done || !(D.text.answer === null || set.includes(D.text.answer));
+  tx.hidden = (!!D.done && !(D.check && words(k))) || !(D.text.answer === null || set.includes(D.text.answer));
+  tx.readOnly = !!D.done;
+  if (D.done && D.check) document.querySelectorAll("#choices button, #boxline button, #proxx").forEach(b => { b.disabled = true; });
   if (document.activeElement !== tx) tx.value = words(k);
   if (D.second) { $("secondq").textContent = item().second.head; $("secondlines").textContent = item().second.lines.join("\\n"); }
-  $("progress").textContent = "Clip " + (item().i + 1) + " of " + D.n + (D.second ? " (" + (cur + 1) + " in this order)" : "") +
+  $("progress").textContent = "Clip " + (item().i + 1) + " of " + D.n + (D.second && !D.check ? " (" + (cur + 1) + " in this order)" : "") +
     " · " + Object.keys(answers).length + " answered"; }
-function begin(){ switching = false; finished = false; $("vnote").hidden = true; const p = P(); v.currentTime = p.clip_from; v.playbackRate = rate;
-  v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
-function setPart(k){ part = k; switching = true; ctx.clearRect(0, 0, c.width, c.height); v.src = P().video; v.muted = true; $("nobox").hidden = !P().no_box; }
+// The time bar: the clip's length over all its parts, where it is, and what has been on screen; a click or a drag moves
+// there. ``at``: the clip's time now; ``goTo``: where the part being loaded starts, when the reviewer moved into it.
+const spans = () => item().parts.map(p => Math.max(0, p.clip_to - p.clip_from));
+const total = () => spans().reduce((a, b) => a + b, 0);
+const upTo = k => spans().slice(0, k).reduce((a, b) => a + b, 0);   // the clip's time at which part k opens
+const mmss = x => Math.floor(x / 60) + ":" + String(Math.floor(x % 60)).padStart(2, "0");
+const seenBy = {};
+let at = 0, goTo = null, barKey = "";
+function timebar(){ const T = total(), n = Math.max(1, Math.ceil(T)), k = String(item().i), seen = seenBy[k] || (seenBy[k] = new Set());
+  const key = k + ":" + Math.floor(at * 10) + ":" + seen.size; if (key === barKey) return; barKey = key;
+  $("tnow").textContent = mmss(at) + " / " + mmss(T);
+  $("now").style.left = (T ? Math.min(at / T, 1) * 100 : 0) + "%";
+  const stops = []; let from = null;
+  for (let i = 0; i <= n; i++) { const on = i < n && seen.has(i);
+    if (on && from === null) from = i;
+    if (!on && from !== null) { const a = from / n * 100 + "%", b = i / n * 100 + "%";
+      stops.push("var(--line) " + a, "var(--muted) " + a, "var(--muted) " + b, "var(--line) " + b); from = null; } }
+  $("track").style.background = stops.length ? "linear-gradient(to right," + stops.join(",") + ")" : "";
+  $("tseen").textContent = "seen " + Math.round(Math.min(seen.size, n) / n * 100) + "%"; }
+function seek(f){ if (!item()) return; const T = total(), sp = spans(); if (!T) return;
+  let x = Math.min(Math.max(f, 0), 1) * T, k = 0;
+  while (k < sp.length - 1 && x >= sp[k]) { x -= sp[k]; k++; }
+  const t = item().parts[k].clip_from + Math.min(x, sp[k]);
+  at = upTo(k) + Math.min(x, sp[k]); finished = false;
+  if (k !== part) { goTo = t; setPart(k); }        // that part's file loads, then the clip goes on from there
+  else if (switching) goTo = t;
+  else { v.currentTime = t; if (v.paused) $("toggle").textContent = "Play"; }
+  timebar(); }
+const track = $("track"); let dragging = false;
+const frac = ev => { const r = track.getBoundingClientRect(); return r.width ? (ev.clientX - r.left) / r.width : 0; };
+track.onpointerdown = ev => { dragging = true; if (track.setPointerCapture) track.setPointerCapture(ev.pointerId); seek(frac(ev)); };
+track.onpointermove = ev => { if (dragging) seek(frac(ev)); };
+track.onpointerup = track.onpointercancel = () => { dragging = false; };
+// 距离 on the box (the check page): what the model read of how close the person was, at this moment of the clip; its
+// button, a click on the box and the key mark that reading wrong, or take the mark back.
+let boxAt = null;
+function reading(){ const e = (P().prox || []).filter(e => e[0] <= v.currentTime).pop(); return e && e[1] !== null ? e : null; }
+function proxDraw(rect){ const el = $("prox"), e = D.check && !switching ? reading() : null; boxAt = rect;
+  if (!e) { el.hidden = true; return; }
+  el.hidden = false; $("proxd").textContent = D.check.prox.label + e[1];
+  el.className = (answers[String(item().i)] || []).includes("~" + e[2]) ? "on" : "";
+  el.style.left = (rect ? rect[0] : 8) + "px"; el.style.top = (rect ? Math.max(0, rect[1] - 30) : 8) + "px";
+  el.style.minWidth = (rect ? Math.max(rect[2], 110) : 110) + "px"; }
+function proxToggle(){ const e = D.check && !switching ? reading() : null; if (e) toggle("~" + e[2]); }
+$("proxx").onclick = proxToggle;
+v.onclick = ev => { const r = boxAt; if (r && ev.offsetX >= r[0] && ev.offsetX <= r[0] + r[2] && ev.offsetY >= r[1] && ev.offsetY <= r[1] + r[3]) proxToggle(); };
+function begin(){ switching = false; finished = false; $("vnote").hidden = true; const p = P(); v.currentTime = goTo === null ? p.clip_from : goTo; goTo = null;
+  v.playbackRate = rate; v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
+function setPart(k){ part = k; switching = true; ctx.clearRect(0, 0, c.width, c.height); $("prox").hidden = true; v.src = P().video; v.muted = true; $("nobox").hidden = !P().no_box; }
 function finish(){ finished = true; v.pause(); $("toggle").textContent = FROM_START; }  // the clip is over, though the file may be shorter than its end
-function load(){ v.pause(); setPart(0); marks(); }
-function replay(){ finished = false; if (part !== 0) setPart(0); else begin(); }  // the first part again; the speed carries over
+function load(){ v.pause(); goTo = null; at = 0; setPart(0); marks(); timebar(); }
+function replay(){ finished = false; goTo = null; if (part !== 0) setPart(0); else begin(); }  // the first part again; the speed carries over
 v.addEventListener("loadedmetadata", begin);
 v.addEventListener("ended", () => { if (!switching && part < item().parts.length - 1) setPart(part + 1); else finish(); });
 v.addEventListener("error", () => { switching = false; v.pause(); $("toggle").textContent = "Play"; $("vnote").hidden = false;
   $("vnote").textContent = "这一段录像打不开。看不清的话，请选「看不清」作答。（This part of the footage cannot be played; if you cannot tell, answer 看不清.）"; });
 $("replay").onclick = replay;
-$("toggle").onclick = () => { if (finished) replay();  // an ended clip starts again at the first part's clip start, never at 0:00 of a file
+$("toggle").onclick = () => { if (finished || v.ended) replay();  // an ended clip starts again at the first part's clip start, never at 0:00 of a file
   else if (v.paused) { v.play().catch(() => {}); $("toggle").textContent = "Pause"; }
   else { v.pause(); $("toggle").textContent = "Play"; } };
 // the entry nearest t when within `within` seconds of it, else null; a blue entry with no box (a moment fed where nothing is
@@ -1536,9 +1950,9 @@ function nearest(bs, t, within){ if (!bs.length) return null; let lo = 0, hi = b
 function draw(it){ const w = v.clientWidth, h = v.clientHeight;
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   ctx.clearRect(0, 0, w, h);
-  if (!v.videoWidth) return;
+  if (!v.videoWidth) return proxDraw(null);
   const r = nearest(it.boxes, v.currentTime, """ + str(BOX_NEAR_S) + """), b = nearest(it.blue, v.currentTime, """ + str(BLUE_NEAR_S) + """);
-  if (!r && !(b && b.length === 5)) return;
+  if (!r && !(b && b.length === 5)) return proxDraw(null);
   const fw = it.frame_w || v.videoWidth, fh = it.frame_h || v.videoHeight, ar = v.videoWidth / v.videoHeight;
   let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
   const ox = (w - dw) / 2, oy = (h - dh) / 2, sx = dw / fw, sy = dh / fh;
@@ -1547,12 +1961,17 @@ function draw(it){ const w = v.clientWidth, h = v.clientHeight;
     ctx.strokeStyle = "rgba(0,0,0,0.85)"; ctx.lineWidth = 7; ctx.strokeRect(X, Y, bw, bh);
     ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.strokeRect(X, Y, bw, bh); };
   if (r) one(r, "#ef4444");
-  if (b && b.length === 5) one(b, "#3b82f6"); }
+  if (b && b.length === 5) one(b, "#3b82f6");
+  const x = r || b; proxDraw([ox + x[1] * sx, oy + x[2] * sy, (x[3] - x[1]) * sx, (x[4] - x[2]) * sy]); }
 function tick(){ const it = item();
   if (it && !switching && v.readyState > 0) { const p = P();
     if (!v.paused && v.currentTime >= p.clip_to) {
       if (part < it.parts.length - 1) { setPart(part + 1); requestAnimationFrame(tick); return; }  // on into the next recording
       v.currentTime = p.clip_to; finish(); }
+    at = upTo(part) + Math.min(Math.max(v.currentTime - p.clip_from, 0), spans()[part]);
+    // seen = on screen while playing: a second the bar was only dragged across, or a paused picture, is not seen
+    if (!v.paused && !dragging) (seenBy[String(it.i)] || (seenBy[String(it.i)] = new Set())).add(Math.min(Math.floor(at), Math.max(0, Math.ceil(total()) - 1)));
+    timebar();
     draw(p); }
   requestAnimationFrame(tick); }
 async function post(body){ const r = await fetch(MARKS, {method: "POST",
@@ -1583,7 +2002,8 @@ function toggle(key){ if (D.done) return; if (!loaded) { status("Still loading s
   const k = String(item().i), before = answers[k] || [];
   let set;
   if (before.includes(key)) set = before.filter(x => x !== key);         // untick
-  else if (D.second) set = before.filter(x => row(x) !== row(key)).concat([key]);   // one mark a word
+  else if (D.second && free(key)) set = before.concat([key]);               // the check page's ticks that stand on their own
+  else if (D.second) set = before.filter(x => free(x) || row(x) !== row(key)).concat([key]);   // one mark a word
   else if (D.single.includes(key)) set = [key];                          // can't tell / the box answer: alone
   else set = before.filter(x => !D.single.includes(x)).concat([key]);    // an activity clears them
   set = opts().map(o => o[0]).filter(x => set.includes(x));              // the buttons' order
@@ -1606,9 +2026,9 @@ $("next").onclick = () => { if (cur < D.n - 1) { cur++; load(); } };
 $("done").onclick = async () => { if (closing) return; closing = true;   // no tick from here on: it would arrive after done
   await chain;                                                                 // the ticks before it, saved or failed
   if (unsaved.size) { closing = false; return saveState(); }                  // never closed over a change that did not save
-  const left = D.n - Object.keys(answers).length, asks = [];
-  const bare = D.text.answer === null ? 0 : Object.keys(answers).filter(k => answers[k].includes(D.text.answer) && !words(k)).length;
-  if (left) asks.push(left + " clip(s) have no answer.");
+  const left = D.items.filter(todo).length, asks = [], ask = D.text.answer !== null ? D.text.answer : D.text.ask;
+  const bare = ask ? Object.keys(answers).filter(k => answers[k].includes(ask) && !words(k)).length : 0;
+  if (left) asks.push(left + (D.check ? " clip(s) have a word of the model's without a mark." : " clip(s) have no answer."));
   if (bare) asks.push(bare + " clip(s) ticked " + D.text.label + " have no text.");
   if (asks.length && !confirm(asks.join(" ") + " Mark this unit done anyway? It takes no more answers after that.")) {
     closing = false; return; }
@@ -1619,16 +2039,17 @@ document.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT") 
   if (k === "ArrowLeft") return $("prev").onclick(); if (k === "ArrowRight") return $("next").onclick();
   if (k === " ") { ev.preventDefault(); return replay(); }
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;   // a browser shortcut (Ctrl+W, Cmd+1), not an answer
+  if (D.check && k.toLowerCase() === D.check.prox.key) return proxToggle();
   const o = opts().find(o => o[2] && o[2] === k.toLowerCase()); if (o) toggle(o[0]); });
 fetch(MARKS).then(r => r.json()).then(m => { answers = m.answers || {}; texts = m.texts || {}; if (!$("reviewer").value) $("reviewer").value = m.reviewer || "";
-  loaded = true; const first = D.items.findIndex(it => !(String(it.i) in answers)); cur = first < 0 ? 0 : first; load();
+  loaded = true; const first = D.items.findIndex(todo); cur = first < 0 ? 0 : first; load();
   })
   .catch(() => status("Could not load saved answers; reload the page", true));
-if (D.done) { $("choices").hidden = true; $("done").hidden = true; $("donenote").hidden = false; }
+if (D.done) { $("choices").hidden = !D.check; $("done").hidden = true; $("donenote").hidden = false; }   // a checked unit still shows its marks
 // where a finished unit goes on from here; the words and addresses come with the data, so an open unit's page holds none
 (D.links || []).forEach(l => { const a = document.createElement("a"); a.textContent = l[0]; a.href = l[1];
   $("donenote").appendChild(document.createTextNode(" · ")); $("donenote").appendChild(a); });
-if (D.second) { $("howto").textContent = D.second.intro; $("done").hidden = true; $("secondq").hidden = false; $("secondlines").hidden = false; }
+if (D.second) { $("howto").textContent = D.second.intro; if (!D.check) $("done").hidden = true; $("secondq").hidden = false; $("secondlines").hidden = false; }
 if (D.n) { load(); tick(); } else { $("choices").textContent = "Nothing was drawn for this unit."; }
 </script></main></body></html>"""
 
@@ -1682,10 +2103,16 @@ def handle_get(h, A: ActStore, parts: list[str]) -> None:
     fz = A.frozen(parts[1])
     if fz is None:
         return h._send(404, b"no such night", "text/plain")
+    if parts[2:] == ["check", "marks"]:  # /act/<unit>/check/marks: the check page's saved marks
+        if not is_check(A.marks(parts[1])):
+            return h._send(404, b"not found", "text/plain")
+        return h._json(200, check_reply(A.check(parts[1], fz)))
     if len(parts) == 4 or parts[2:] == ["second"]:  # /act/<unit>/second and /second/marks: only once the unit is done
         if parts[2:] not in (["second"], ["second", "marks"]):
             return h._send(404, b"not found", "text/plain")
         mk = A.marks(parts[1])
+        if is_check(mk):
+            return h._send(404, NO_SECOND, "text/plain")
         if not mk["done"]:
             return h._send(403, SECOND_LOCKED, "text/plain")
         if len(parts) == 4:
@@ -1701,14 +2128,18 @@ def handle_get(h, A: ActStore, parts: list[str]) -> None:
         return serve_video(h, A, items[i]["parts"][j].get("video_url"))
     if len(parts) == 2:
         A.mark_opened(parts[1])   # first: what is served now follows the same rule as every later visit
-        return h._send(200, night_html(page_data(parts[1], fz, A.marks(parts[1])["done"], A.blue(parts[1]))).encode(),
-                       "text/html; charset=utf-8")
+        mk = A.marks(parts[1])
+        data = (check_data if is_check(mk) else page_data)(parts[1], fz, mk["done"], A.blue(parts[1]))
+        return h._send(200, night_html(data).encode(), "text/html; charset=utf-8")
     if parts[2] == "marks":
         return h._json(200, A.marks(parts[1]))
     if parts[2] == "results":
         mk = A.marks(parts[1])
         if not mk["done"]:
             return h._send(403, b"results are shown when the night is marked done", "text/plain")
+        if is_check(mk):
+            return h._send(200, check_results_html(parts[1], fz, A.check(parts[1], fz), has_blue(A.blue(parts[1]))).encode(),
+                           "text/html; charset=utf-8")
         return h._send(200, results_html(parts[1], fz, mk, has_blue(A.blue(parts[1])), A.second(parts[1], fz)).encode(),
                        "text/html; charset=utf-8")
     return h._send(404, b"not found", "text/plain")
@@ -1716,7 +2147,8 @@ def handle_get(h, A: ActStore, parts: list[str]) -> None:
 
 def handle_post(h, A: ActStore, parts: list[str]) -> None:
     """``POST /act/<night>/marks``: one answer, or ``done``. ``POST /act/<night>/second/marks``: one second-look mark, refused
-    until the unit is done. The caller has checked the host name and the review header."""
+    until the unit is done. ``POST /act/<night>/check/marks``: one clip's check-page answer, or ``done``. The caller has
+    checked the host name and the review header."""
     fz = A.frozen(parts[1])
     if fz is None:
         return h._send(404, b"no such night", "text/plain")
@@ -1726,11 +2158,15 @@ def handle_post(h, A: ActStore, parts: list[str]) -> None:
     size = int(raw)
     if size > MAX_POST:
         return h._send(413, b"too large", "text/plain")
-    if len(parts) == 4 and not A.marks(parts[1])["done"]:  # before the body is read: a bad one gets the same answer
+    second, check = parts[2:] == ["second", "marks"], parts[2:] == ["check", "marks"]
+    if second and is_check(A.marks(parts[1])):
+        return h._send(404, NO_SECOND, "text/plain")
+    if second and not A.marks(parts[1])["done"]:  # before the body is read: a bad one gets the same answer
         return h._send(403, SECOND_LOCKED, "text/plain")
     try:
         body = json.loads(h.rfile.read(size) or b"{}")
-        out = second_reply(A.save_second(parts[1], fz, body)) if len(parts) == 4 else A.save(parts[1], fz, body)
+        out = (second_reply(A.save_second(parts[1], fz, body)) if second
+               else check_reply(A.save_check(parts[1], fz, body)) if check else A.save(parts[1], fz, body))
     except NotDone:
         return h._send(403, SECOND_LOCKED, "text/plain")
     except (ValueError, json.JSONDecodeError) as e:
